@@ -25,11 +25,11 @@ type SpanProps = {
  * Component that parses ANSI escape codes and renders them using Text components.
  *
  * Use this as an escape hatch when you have pre-formatted ANSI strings from
- * external tools (like cli-highlight) that need to be rendered in Ink.
+ * syntax highlighting that need to be rendered in Ink.
  *
  * Memoized to prevent re-renders when parent changes but children string is the same.
  */
-export const Ansi = React.memo(function Ansi(t0) {
+export const Ansi = React.memo(function Ansi(t0: Props) {
   const $ = _c(12);
   const {
     children,

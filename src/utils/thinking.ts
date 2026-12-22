@@ -2,15 +2,32 @@
 import type { Theme } from './theme.js'
 import { feature } from 'bun:bundle'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import { getCanonicalName } from './model/model.js'
+import {
+  getCatalogEntriesForRoute,
+  getModel,
+  resolveActiveRouteIdFromEnv,
+} from '../integrations/index.js'
+import {
+  getCanonicalName,
+  normalizeModelStringForAPI,
+} from './model/model.js'
+import { isClaude5ModelId } from './model/modelIdMatch.js'
+import { resolveAntModel } from './model/antModels.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
-import { getAPIProvider } from './model/providers.js'
+import {
+  getAPIProvider,
+} from './model/providers.js'
 import { getSettingsWithErrors } from './settings/settings.js'
+import { isEnvTruthy } from './envUtils.js'
 
 export type ThinkingConfig =
   | { type: 'adaptive' }
   | { type: 'enabled'; budgetTokens: number }
   | { type: 'disabled' }
+
+export function isUltrathinkDisabledByEnv(): boolean {
+  return isEnvTruthy(process.env.OPENCLAUDE_DISABLE_ULTRATHINK)
+}
 
 /**
  * Build-time gate (feature) + runtime gate (GrowthBook). The build flag
@@ -21,6 +38,15 @@ export function isUltrathinkEnabled(): boolean {
     return false
   }
   return getFeatureValue_CACHED_MAY_BE_STALE('tengu_turtle_carbon', true)
+}
+
+/**
+ * Whether the "ultrathink" keyword escalates effort this turn. The env
+ * opt-out lives here rather than in isUltrathinkEnabled, which also feeds
+ * the default-effort resolver in effort.ts.
+ */
+export function isUltrathinkKeywordArmed(): boolean {
+  return isUltrathinkEnabled() && !isUltrathinkDisabledByEnv()
 }
 
 /**
@@ -77,6 +103,27 @@ const RAINBOW_SHIMMER_COLORS: Array<keyof Theme> = [
   'rainbow_violet_shimmer',
 ]
 
+function routeCatalogSupportsThinking(model: string): boolean | undefined {
+  const routeId = resolveActiveRouteIdFromEnv(process.env)
+  if (!routeId || routeId === 'anthropic') {
+    return undefined
+  }
+
+  const normalizedModel = model.trim().split('?', 1)[0]!.trim().toLowerCase()
+  const entry = getCatalogEntriesForRoute(routeId).find(catalogEntry =>
+    catalogEntry.apiName.trim().toLowerCase() === normalizedModel ||
+    catalogEntry.id.trim().toLowerCase() === normalizedModel,
+  )
+
+  if (entry?.capabilities?.supportsReasoning !== undefined) {
+    return entry.capabilities.supportsReasoning
+  }
+
+  return entry?.modelDescriptorId
+    ? getModel(entry.modelDescriptorId)?.capabilities.supportsReasoning
+    : undefined
+}
+
 export function getRainbowColor(
   charIndex: number,
   shimmer: boolean = false,
@@ -105,19 +152,46 @@ export function modelSupportsThinking(model: string): boolean {
   if (provider === 'foundry' || provider === 'firstParty') {
     return !canonical.includes('claude-3-')
   }
+  if (
+    canonical.startsWith('deepseek-v4-') ||
+    canonical === 'deepseek-reasoner'
+  ) {
+    return true
+  }
+  if (provider === 'openai') {
+    const descriptorSupportsThinking = routeCatalogSupportsThinking(model)
+    if (descriptorSupportsThinking !== undefined) {
+      return descriptorSupportsThinking
+    }
+    const routeId = resolveActiveRouteIdFromEnv(process.env)
+    if (routeId === 'ollama') {
+      return false
+    }
+  }
   // 3P (Bedrock/Vertex): only Opus 4+ and Sonnet 4+
   return canonical.includes('sonnet-4') || canonical.includes('opus-4')
 }
 
 // @[MODEL LAUNCH]: Add the new model to the allowlist if it supports adaptive thinking.
 export function modelSupportsAdaptiveThinking(model: string): boolean {
-  const supported3P = get3PModelCapabilityOverride(model, 'adaptive_thinking')
+  const normalizedModel = normalizeModelStringForAPI(model)
+  const supported3P =
+    get3PModelCapabilityOverride(model, 'adaptive_thinking') ??
+    (normalizedModel !== model
+      ? get3PModelCapabilityOverride(normalizedModel, 'adaptive_thinking')
+      : undefined)
   if (supported3P !== undefined) {
     return supported3P
   }
-  const canonical = getCanonicalName(model)
+  const canonical = getCanonicalName(normalizedModel)
+  // Claude 5 rejects legacy budget_tokens thinking. Match both the literal id
+  // and its canonical name so a modelOverride targeting a Claude 5 id (or an
+  // opaque ARN overriding one, with or without a [1m] tag) stays adaptive.
+  if (isClaude5ModelId(model) || isClaude5ModelId(canonical)) {
+    return true
+  }
   // Supported by a subset of Claude 4 models
-  if (canonical.includes('opus-4-6') || canonical.includes('sonnet-4-6')) {
+  if (canonical.includes('opus-4-8') || canonical.includes('opus-4-7') || canonical.includes('opus-4-6') || canonical.includes('sonnet-4-6')) {
     return true
   }
   // Exclude any other known legacy models (allowlist above catches 4-6 variants first)
@@ -159,4 +233,31 @@ export function shouldEnableThinkingByDefault(): boolean {
 
   // Enable thinking by default unless explicitly disabled.
   return true
+}
+
+/**
+ * Whether the request should use adaptive thinking.
+ *
+ * `OPENCLAUDE_DISABLE_ADAPTIVE_THINKING` selects the legacy budget body for
+ * older models. Claude 5 rejects that body, so the flag cannot change its
+ * thinking shape.
+ */
+export function useAdaptiveThinkingForModel(model: string): boolean {
+  if (!modelSupportsAdaptiveThinking(model)) return false
+  if (!isEnvTruthy(process.env.OPENCLAUDE_DISABLE_ADAPTIVE_THINKING)) return true
+  return (
+    isClaude5ModelId(model) ||
+    isClaude5ModelId(getCanonicalName(normalizeModelStringForAPI(model)))
+  )
+}
+
+export function shouldUseThinkingForModel(
+  model: string,
+  thinkingConfig: ThinkingConfig,
+): boolean {
+  return (
+    thinkingConfig.type !== 'disabled' &&
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_THINKING) &&
+    modelSupportsThinking(model)
+  )
 }

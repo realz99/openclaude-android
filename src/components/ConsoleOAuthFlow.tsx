@@ -11,8 +11,18 @@ import { sendNotification } from '../services/notifier.js';
 import { OAuthService } from '../services/oauth/index.js';
 import { getOauthAccountInfo, validateForceLoginOrg } from '../utils/auth.js';
 import { logError } from '../utils/log.js';
+import { getEnvProviderOption } from '../utils/envProviderOption.js';
+import { getLocalOpenAICompatibleProviderLabel } from '../utils/providerDiscovery.js';
+import { isBareMode } from '../utils/envUtils.js';
+import { type ProviderProfile } from '../utils/config.js';
+import {
+  addProviderProfile,
+  getProviderProfiles,
+  setActiveProviderProfile,
+  updateProviderProfile,
+} from '../utils/providerProfiles.js';
 import { getSettings_DEPRECATED } from '../utils/settings/settings.js';
-import { ProviderWizard } from '../commands/provider/provider.js';
+import { ProviderManager } from './ProviderManager.js';
 import { Select } from './CustomSelect/select.js';
 import { KeyboardShortcutHint } from './design-system/KeyboardShortcutHint.js';
 import { Spinner } from './Spinner.js';
@@ -35,6 +45,8 @@ type OAuthStatus = {
 } // Initial state, waiting to select login method
 | {
   state: 'platform_setup';
+  initialScreen?: 'select-preset' | 'codex-oauth';
+  presetSelection?: 'third-party' | 'custom';
 } // Show third-party provider setup flow
 | {
   state: 'platform_setup_complete';
@@ -72,7 +84,7 @@ export function ConsoleOAuthFlow({
   const settings = getSettings_DEPRECATED() || {};
   const forceLoginMethod = forceLoginMethodProp ?? settings.forceLoginMethod;
   const orgUUID = settings.forceLoginOrgUUID;
-  const forcedMethodMessage = forceLoginMethod === 'claudeai' ? 'Login method pre-selected: Subscription Plan (Claude Pro/Max)' : forceLoginMethod === 'console' ? 'Login method pre-selected: API Usage Billing (Anthropic Console)' : null;
+  const forcedMethodMessage = forceLoginMethod === 'claudeai' ? 'Login method pre-selected: Subscription Plan' : forceLoginMethod === 'console' ? 'Login method pre-selected: API Usage Billing' : null;
   const terminal = useTerminalNotification();
   const [oauthStatus, setOAuthStatus] = useState<OAuthStatus>(() => {
     if (initialStatus) {
@@ -247,7 +259,7 @@ export function ConsoleOAuthFlow({
       });
       if (mode === 'setup-token') {
         // For setup-token mode, return the OAuth access token directly (it can be used as an API key)
-        // Don't save to keychain - the token is displayed for manual use with CLAUDE_CODE_OAUTH_TOKEN
+        // Don't save to keychain - the token is displayed for manual use with OPENCLAUDE_OAUTH_TOKEN
         setOAuthStatus({
           state: 'success',
           token: result.accessToken
@@ -262,7 +274,7 @@ export function ConsoleOAuthFlow({
           state: 'success'
         });
         void sendNotification({
-          message: 'Claude Code login successful',
+          message: 'OpenClaude login successful',
           notificationType: 'auth_success'
         }, terminal);
       }
@@ -341,7 +353,7 @@ export function ConsoleOAuthFlow({
               </Text>
               <Text dimColor>
                 Use this token by setting: export
-                CLAUDE_CODE_OAUTH_TOKEN=&lt;token&gt;
+                OPENCLAUDE_OAUTH_TOKEN=&lt;token&gt;
               </Text>
             </Box>
           </Box>}
@@ -382,16 +394,51 @@ function OAuthStatusMessage({
 }: OAuthStatusMessageProps) {
   switch (oauthStatus.state) {
     case 'idle': {
-      const promptText =
-        startingMessage ||
-        'Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.'
+      const promptText = startingMessage || 'Please select a brain for your Assistant:'
+
+      // OPENAI_BASE_URL/OPENAI_MODEL in the environment signal an
+      // OpenAI-compatible setup the user already has — offer to adopt it as
+      // the active provider profile instead of walking them through login for
+      // an account they may never have wanted. Env vars alone do NOT activate
+      // the route (resolveActiveRouteIdFromEnv requires OPENCLAUDE_USE_OPENAI
+      // or a saved profile), so selecting this saves + activates a profile.
+      // Endpoint + model gate the option; dedicated-only routes additionally
+      // require their route-owned credential so an incomplete env is not saved.
+      // getEnvProviderOption owns the secret-disclosure boundary: only
+      // `displayBaseUrl` (redacted) may be rendered — the raw `baseUrl`
+      // exists solely for profile creation/activation. See its tests for
+      // the credential cases.
+      const {
+        available: envConfigAvailable,
+        varName: envBaseUrlVarName,
+        baseUrl: envBaseUrl,
+        apiKey: envApiKey,
+        displayBaseUrl: envBaseUrlForDisplay,
+        model: envModel,
+      } = getEnvProviderOption()
 
       const loginOptions = [
+        ...(envConfigAvailable
+          ? [
+              {
+                label: (
+                  <Text>
+                    Use current environment configuration ·{' '}
+                    <Text dimColor>
+                      {envBaseUrlVarName}={envBaseUrlForDisplay}
+                    </Text>
+                    {'\n'}
+                  </Text>
+                ),
+                value: 'environment' as const,
+              },
+            ]
+          : []),
         {
           label: (
             <Text>
-              Claude account with subscription ·{' '}
-              <Text dimColor>Pro, Max, Team, or Enterprise</Text>
+              Subscription plan ·{' '}
+              <Text dimColor>Claude subscription sign-in</Text>
               {'\n'}
             </Text>
           ),
@@ -400,36 +447,143 @@ function OAuthStatusMessage({
         {
           label: (
             <Text>
-              Anthropic Console account ·{' '}
-              <Text dimColor>API usage billing</Text>
+              API usage billing ·{' '}
+              <Text dimColor>Anthropic Console API access</Text>
               {'\n'}
             </Text>
           ),
           value: 'console' as const,
         },
+        ...(!isBareMode()
+          ? [
+              {
+                label: (
+                  <Text>
+                    Subscription account ·{' '}
+                    <Text dimColor>Codex subscription sign-in</Text>
+                    {'\n'}
+                  </Text>
+                ),
+                value: 'codex' as const,
+              },
+            ]
+          : []),
         {
           label: (
             <Text>
               3rd-party platform ·{' '}
-              <Text dimColor>OpenAI, Gemini, Bedrock, Ollama, and more</Text>
+              <Text dimColor>supported model providers</Text>
               {'\n'}
             </Text>
           ),
           value: 'platform' as const,
+        },
+        {
+          label: (
+            <Text>
+              Custom provider · <Text dimColor>manual configuration</Text>
+              {'\n'}
+            </Text>
+          ),
+          value: 'custom-provider' as const,
         },
       ]
 
       return (
         <Box flexDirection="column" gap={1} marginTop={1}>
           <Text bold>{promptText}</Text>
-          <Text>Select login method:</Text>
           <Box>
             <Select
               options={loginOptions}
               onChange={value => {
+                if (value === 'environment') {
+                  // Re-entering this flow with the same env must not stack
+                  // near-identical profiles: reuse (and activate) an existing
+                  // profile matching the env base URL + model before creating
+                  // a new one. setActiveProviderProfile also re-applies the
+                  // profile env and syncs the startup profile file.
+                  const existing = getProviderProfiles().find(
+                    profile =>
+                      profile.baseUrl?.trim() === envBaseUrl?.trim() &&
+                      profile.model?.trim() === envModel?.trim(),
+                  )
+                  let saved: ProviderProfile | null
+                  if (existing) {
+                    // Refresh the stored credential from the environment
+                    // before activating: the env is the source of truth the
+                    // user just chose, so a rotated route-owned credential must
+                    // not leave the profile running on a stale key. Keep the
+                    // existing key when the env no longer carries one rather
+                    // than blanking a working credential.
+                    //
+                    // updateProviderProfile REPLACES the profile (toProfile
+                    // builds a fresh object, it does not merge), so spread
+                    // the existing profile first — otherwise a configured
+                    // apiFormat / auth header / customHeaders / context
+                    // length would be silently dropped on refresh.
+                    const refreshed = updateProviderProfile(
+                      existing.id,
+                      {
+                        ...existing,
+                        apiKey: envApiKey ?? existing.apiKey,
+                      },
+                      { credentialSource: 'environment' },
+                    )
+                    if (!refreshed) {
+                      // The env values failed profile validation. Activating
+                      // now would claim a refresh that did not happen, so send
+                      // the user to guided setup instead of silently running
+                      // on the stale credential.
+                      setOAuthStatus({ state: 'platform_setup' })
+                      return
+                    }
+                    saved = setActiveProviderProfile(existing.id)
+                  } else {
+                    saved = addProviderProfile(
+                      {
+                        name: getLocalOpenAICompatibleProviderLabel(envBaseUrl),
+                        baseUrl: envBaseUrl as string,
+                        model: envModel as string,
+                        apiKey: envApiKey,
+                      },
+                      {
+                        makeActive: true,
+                        credentialSource: 'environment',
+                      },
+                    )
+                  }
+                  if (!saved) {
+                    // Env values failed profile validation — fall back to the
+                    // guided provider setup with fields prefilled from env.
+                    setOAuthStatus({ state: 'platform_setup' })
+                    return
+                  }
+                  logEvent('tengu_oauth_env_config_selected', {})
+                  setOAuthStatus({
+                    state: 'platform_setup_complete',
+                    message: `${existing ? 'Activated' : 'Saved'} ${saved.name} (${envBaseUrlForDisplay}) as your active provider.`,
+                  })
+                  return
+                }
                 if (value === 'platform') {
                   logEvent('tengu_oauth_platform_selected', {})
-                  setOAuthStatus({ state: 'platform_setup' })
+                  setOAuthStatus({
+                    state: 'platform_setup',
+                    presetSelection: 'third-party',
+                  })
+                  return
+                }
+                if (value === 'custom-provider') {
+                  logEvent('tengu_oauth_custom_provider_selected', {})
+                  setOAuthStatus({
+                    state: 'platform_setup',
+                    presetSelection: 'custom',
+                  })
+                  return
+                }
+                if (value === 'codex') {
+                  logEvent('tengu_oauth_codex_selected', {})
+                  setOAuthStatus({ state: 'platform_setup', initialScreen: 'codex-oauth' })
                   return
                 }
 
@@ -450,16 +604,19 @@ function OAuthStatusMessage({
 
     case 'platform_setup':
       return (
-        <ProviderWizard
+        <ProviderManager
+          mode="first-run"
+          initialScreen={oauthStatus.initialScreen}
+          presetSelection={oauthStatus.presetSelection}
           onDone={result => {
-            if (!result) {
+            if (!result || result.action !== 'saved' || !result.message) {
               setOAuthStatus({ state: 'idle' })
               return
             }
 
             setOAuthStatus({
               state: 'platform_setup_complete',
-              message: result,
+              message: result.message,
             })
           }}
         />
@@ -511,7 +668,7 @@ function OAuthStatusMessage({
         <Box flexDirection="column" gap={1}>
           <Box>
             <Spinner />
-            <Text>Creating API key for Claude Code…</Text>
+            <Text>Creating API key for OpenClaude…</Text>
           </Box>
         </Box>
       )

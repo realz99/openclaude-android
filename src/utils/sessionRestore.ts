@@ -2,11 +2,16 @@ import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import { dirname } from 'path'
 import {
+  getCwdState,
   getMainLoopModelOverride,
+  getOriginalCwd,
+  getProjectRoot,
   getSessionId,
+  setCwdState,
   setMainLoopModelOverride,
   setMainThreadAgentType,
   setOriginalCwd,
+  setProjectRoot,
   switchSession,
 } from '../bootstrap/state.js'
 import { clearSystemPromptSections } from '../constants/systemPromptSections.js'
@@ -19,6 +24,14 @@ import {
   getActiveAgentsFromList,
   getAgentDefinitionsWithOverrides,
 } from '../tools/AgentTool/loadAgentsDir.js'
+import {
+  CODE_MODE_RESUME_GUIDANCE,
+  CODE_MODE_STARTUP_NOTICE,
+  getReplModeConversationOverride,
+  isReplModeEnabled,
+  isReplModeEligibleForSession,
+  setReplModeForConversation,
+} from '../tools/REPLTool/constants.js'
 import { TODO_WRITE_TOOL_NAME } from '../tools/TodoWriteTool/constants.js'
 import { asSessionId } from '../types/ids.js'
 import type {
@@ -42,6 +55,8 @@ import type { FileHistorySnapshot } from './fileHistory.js'
 import { fileHistoryRestoreStateFromLog } from './fileHistory.js'
 import { createSystemMessage } from './messages.js'
 import { parseUserSpecifiedModel } from './model/model.js'
+// Import as module object so spyOn works in tests (direct imports bypass spies)
+import * as hooksConfigSnapshot from './hooks/hooksConfigSnapshot.js'
 import { getPlansDirectory } from './plans.js'
 import { setCwd } from './Shell.js'
 import {
@@ -52,10 +67,15 @@ import {
   saveMode,
   saveWorktreeState,
 } from './sessionStorage.js'
+import { prepareGoalForSessionResume } from '../services/goal/state.js'
+import type { GoalState } from '../services/goal/types.js'
 import { isTodoV2Enabled } from './tasks.js'
 import type { TodoList } from './todo/types.js'
 import { TodoListSchema } from './todo/types.js'
-import type { ContentReplacementRecord } from './toolResultStorage.js'
+import {
+  filterContentReplacementsForMessages,
+  type ContentReplacementRecord,
+} from './toolResultStorage.js'
 import {
   getCurrentWorktreeSession,
   restoreWorktreeSession,
@@ -67,6 +87,21 @@ type ResumeResult = {
   attributionSnapshots?: AttributionSnapshotMessage[]
   contextCollapseCommits?: ContextCollapseCommitEntry[]
   contextCollapseSnapshot?: ContextCollapseSnapshotEntry
+  goal?: GoalState | null
+}
+
+export function withCodeModeStartupNotice(messages: Message[]): Message[] {
+  if (
+    !isReplModeEnabled() ||
+    messages.some(message =>
+      message.type === 'system' &&
+      message.subtype === 'informational' &&
+      message.content === CODE_MODE_STARTUP_NOTICE,
+    )
+  ) {
+    return messages
+  }
+  return [...messages, createSystemMessage(CODE_MODE_STARTUP_NOTICE, 'warning')]
 }
 
 /**
@@ -147,6 +182,9 @@ export function restoreSessionStateFromLog(
       }))
     }
   }
+
+  const goal = prepareGoalForSessionResume(result.goal ?? null)
+  setAppState(prev => ({ ...prev, goal }))
 }
 
 /**
@@ -308,10 +346,48 @@ type ResumeLoadResult = {
   customTitle?: string
   tag?: string
   mode?: 'coordinator' | 'normal'
+  codeMode?: boolean
   worktreeSession?: PersistedWorktreeSession | null
   prNumber?: number
   prUrl?: string
   prRepository?: string
+  goal?: GoalState | null
+}
+
+export function createForkSessionInfoMessage(
+  sourceSessionId: string | undefined,
+  newSessionId: string = getSessionId(),
+): Message {
+  return createSystemMessage(
+    `Forked conversation from session ${sourceSessionId ?? 'unknown'} into new session ${newSessionId}. This is conversation branching, not filesystem isolation; no worktree branch or filesystem copy was created.`,
+    'info',
+  )
+}
+
+function clearWorktreeResumeCaches(): void {
+  clearMemoryFileCaches()
+  clearSystemPromptSections()
+  getPlansDirectory.cache.clear?.()
+}
+
+/** Snapshot the actual workspace as well as the logical roots used by tools. */
+export function captureResumeWorkspace(): () => void {
+  const processCwd = process.cwd()
+  const cwd = getCwdState()
+  const originalCwd = getOriginalCwd()
+  const projectRoot = getProjectRoot()
+  const worktree = getCurrentWorktreeSession()
+
+  return () => {
+    process.chdir(processCwd)
+    const rootChanged = getProjectRoot() !== projectRoot
+    setCwdState(cwd)
+    setOriginalCwd(originalCwd)
+    setProjectRoot(projectRoot)
+    restoreWorktreeSession(worktree)
+    if (rootChanged) hooksConfigSnapshot.updateHooksConfigSnapshot()
+    clearWorktreeResumeCaches()
+  }
 }
 
 /**
@@ -351,18 +427,22 @@ export function restoreWorktreeForResume(
 
   setCwd(worktreeSession.worktreePath)
   setOriginalCwd(getCwd())
-  // projectRoot is intentionally NOT set here. The transcript doesn't record
-  // whether the worktree was entered via --worktree (which sets projectRoot)
-  // or EnterWorktreeTool (which doesn't). Leaving projectRoot stable matches
-  // EnterWorktreeTool's behavior — skills/history stay anchored to the
-  // original project.
+  // projectRoot follows the persisted flag: only --worktree startup owns the
+  // project root. Sessions entered via EnterWorktreeTool (and transcripts
+  // written before the flag existed) leave projectRoot stable, so
+  // skills/history stay anchored to the original project.
+  if (worktreeSession.projectRootIsWorktree) {
+    setProjectRoot(worktreeSession.worktreePath)
+    // Match setup.ts's --worktree block and ExitWorktreeTool: a project
+    // root change re-reads hooks so settings-relative configs resolve
+    // against the owning root.
+    hooksConfigSnapshot.updateHooksConfigSnapshot()
+  }
   restoreWorktreeSession(worktreeSession)
   // The /resume slash command calls this mid-session after caches have been
   // populated against the old cwd. Cheap no-ops for the CLI-flag path
   // (caches aren't populated yet there).
-  clearMemoryFileCaches()
-  clearSystemPromptSections()
-  getPlansDirectory.cache.clear?.()
+  clearWorktreeResumeCaches()
 }
 
 /**
@@ -384,9 +464,7 @@ export function exitRestoredWorktree(): void {
   restoreWorktreeSession(null)
   // Worktree state changed, so cached prompt sections that reference it are
   // stale whether or not chdir succeeds below.
-  clearMemoryFileCaches()
-  clearSystemPromptSections()
-  getPlansDirectory.cache.clear?.()
+  clearWorktreeResumeCaches()
 
   try {
     process.chdir(current.originalCwd)
@@ -397,6 +475,68 @@ export function exitRestoredWorktree(): void {
   }
   setCwd(current.originalCwd)
   setOriginalCwd(getCwd())
+  // Mirror restoreWorktreeForResume: when the resumed session owned the
+  // project root, put it back on the directory it came from.
+  if (current.projectRootIsWorktree) {
+    setProjectRoot(current.originalCwd)
+    // Undo the snapshot refresh restoreWorktreeForResume ran on entry, so
+    // hooks resolve against the original root again.
+    hooksConfigSnapshot.updateHooksConfigSnapshot()
+  }
+}
+
+/**
+ * Validate the Code Mode resume contract. Pure check with no side effects.
+ * Code Mode transcripts require the orchestration surface that wrote them.
+ * Direct transcripts keep their original direct-tool contract even when the
+ * current process has Code Mode enabled, so the resumed session never switches
+ * tool contracts mid-history.
+ */
+export function validateCodeModeResumeCompatibility(
+  sessionCodeMode: boolean | undefined,
+): void {
+  if (sessionCodeMode === true && !isReplModeEligibleForSession()) {
+    throw new Error(CODE_MODE_RESUME_GUIDANCE)
+  }
+}
+
+/**
+ * Validate the Code Mode resume contract and activate the resumed session's
+ * conversation mode as a side effect. Retained for callers that manage the
+ * activation lifetime themselves (for example non-interactive entrypoints);
+ * interactive resume paths should use withCodeModeResumeActivation, which
+ * rolls the activation back when the resume fails.
+ */
+export function enforceCodeModeResumeCompatibility(
+  sessionCodeMode: boolean | undefined,
+): void {
+  validateCodeModeResumeCompatibility(sessionCodeMode)
+  setReplModeForConversation(sessionCodeMode === true)
+}
+
+/**
+ * Transactional Code Mode resume activation. Validates the compatibility
+ * contract, snapshots the current conversation mode override, activates the
+ * resumed transcript's mode, and runs `work`. The activation is in place
+ * before any transcript writes or message processing inside `work` that
+ * depend on it. If validation fails or `work` throws, the prior override is
+ * restored, so the current conversation never inherits the resumed session's
+ * mode after a failed resume. On success the activation stays in place for
+ * the resumed conversation.
+ */
+export async function withCodeModeResumeActivation<T>(
+  sessionCodeMode: boolean | undefined,
+  work: () => Promise<T>,
+): Promise<T> {
+  validateCodeModeResumeCompatibility(sessionCodeMode)
+  const previousOverride = getReplModeConversationOverride()
+  setReplModeForConversation(sessionCodeMode === true)
+  try {
+    return await work()
+  } catch (error) {
+    setReplModeForConversation(previousOverride)
+    throw error
+  }
 }
 
 /**
@@ -407,6 +547,34 @@ export function exitRestoredWorktree(): void {
  * and --resume paths in main.tsx.
  */
 export async function processResumedConversation(
+  result: ResumeLoadResult,
+  opts: {
+    forkSession: boolean
+    sessionIdOverride?: string
+    transcriptPath?: string
+    includeAttribution?: boolean
+  },
+  context: {
+    modeApi: CoordinatorModeApi | null
+    mainThreadAgentDefinition: AgentDefinition | undefined
+    agentDefinitions: AgentDefinitionsResult
+    currentCwd: string
+    cliAgents: AgentDefinition[]
+    initialState: AppState
+  },
+): Promise<ProcessedResume> {
+  // Validate and activate transactionally: if any resume side effect below
+  // fails, the helper restores the prior conversation mode override.
+  return withCodeModeResumeActivation(result.codeMode, () =>
+    processResumedConversationActivated(result, opts, context),
+  )
+}
+
+/**
+ * Body of processResumedConversation, run inside the Code Mode activation
+ * transaction owned by withCodeModeResumeActivation.
+ */
+async function processResumedConversationActivated(
   result: ResumeLoadResult,
   opts: {
     forkSession: boolean
@@ -459,7 +627,20 @@ export async function processResumedConversation(
     // → they're classified as FROZEN → full content sent (cache miss, permanent
     // overage). insertContentReplacement stamps sessionId = getSessionId() =
     // the fresh ID, so loadTranscriptFile's keyed lookup will match.
-    await recordContentReplacement(result.contentReplacements)
+    result.contentReplacements = filterContentReplacementsForMessages(
+      result.messages,
+      result.contentReplacements,
+    )
+    if (result.contentReplacements.length) {
+      await recordContentReplacement(result.contentReplacements)
+    }
+  }
+  if (opts.forkSession) {
+    result.messages.push(
+      createForkSessionInfoMessage(
+        opts.sessionIdOverride ?? result.sessionId,
+      ),
+    )
   }
 
   // Restore session metadata so /status shows the saved name and metadata
@@ -545,6 +726,7 @@ export async function processResumedConversation(
       ...(resumedAgentType && { agent: resumedAgentType }),
       ...(restoredAttribution && { attribution: restoredAttribution }),
       ...(standaloneAgentContext && { standaloneAgentContext }),
+      goal: prepareGoalForSessionResume(result.goal ?? null),
       agentDefinitions: refreshedAgentDefs,
     },
   }

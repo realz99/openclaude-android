@@ -20,6 +20,7 @@ import { createServer, type Server } from 'http'
 import { parse } from 'url'
 import xss from 'xss'
 import { openBrowser } from '../../utils/browser.js'
+import { createCombinedAbortSignal } from '../../utils/combinedAbortSignal.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { toError } from '../../utils/errors.js'
 import { logMCPDebug } from '../../utils/log.js'
@@ -27,10 +28,14 @@ import { getPlatform } from '../../utils/platform.js'
 import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
 import { jsonParse } from '../../utils/slowOperations.js'
+import {
+  validateXaaIdpCallbackParams,
+} from './xaaIdpCallback.js'
+import { type CredentialScope, resumeIn } from './credentialScope.js'
 import { buildRedirectUri, findAvailablePort } from './oauthPort.js'
 
 export function isXaaEnabled(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_XAA)
+  return isEnvTruthy(process.env.OPENCLAUDE_ENABLE_XAA)
 }
 
 export type XaaIdpSettings = {
@@ -73,6 +78,12 @@ export type IdpLoginOptions = {
   /** If true, don't auto-open the browser — just call onAuthorizationUrl */
   skipBrowserOpen?: boolean
   abortSignal?: AbortSignal
+  /**
+   * Where the login finishes once the user is back from the IdP, for a
+   * caller whose environment will not be the same by then. See
+   * `CredentialScope`.
+   */
+  credentialScope?: CredentialScope
 }
 
 /**
@@ -201,39 +212,47 @@ export function clearIdpClientSecret(idpIssuer: string): void {
 // the fix. Exported because auth.ts needs the same discovery.
 export async function discoverOidc(
   idpIssuer: string,
+  abortSignal?: AbortSignal,
 ): Promise<OpenIdProviderDiscoveryMetadata> {
   const base = idpIssuer.endsWith('/') ? idpIssuer : idpIssuer + '/'
   const url = new URL('.well-known/openid-configuration', base)
-  // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-  const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(IDP_REQUEST_TIMEOUT_MS),
+  const { signal, cleanup } = createCombinedAbortSignal(abortSignal, {
+    timeoutMs: IDP_REQUEST_TIMEOUT_MS,
   })
-  if (!res.ok) {
-    throw new Error(
-      `XAA IdP: OIDC discovery failed: HTTP ${res.status} at ${url}`,
-    )
-  }
-  // Captive portals and proxy auth pages return 200 with HTML. res.json()
-  // throws a raw SyntaxError before safeParse can give a useful message.
-  let body: unknown
   try {
-    body = await res.json()
-  } catch {
-    throw new Error(
-      `XAA IdP: OIDC discovery returned non-JSON at ${url} (captive portal or proxy?)`,
-    )
+    // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal,
+    })
+    if (!res.ok) {
+      throw new Error(
+        `XAA IdP: OIDC discovery failed: HTTP ${res.status} at ${url}`,
+      )
+    }
+    // Captive portals and proxy auth pages return 200 with HTML. res.json()
+    // throws a raw SyntaxError before safeParse can give a useful message.
+    let body: unknown
+    try {
+      body = await res.json()
+    } catch {
+      throw new Error(
+        `XAA IdP: OIDC discovery returned non-JSON at ${url} (captive portal or proxy?)`,
+      )
+    }
+    const parsed = OpenIdProviderDiscoveryMetadataSchema.safeParse(body)
+    if (!parsed.success) {
+      throw new Error(`XAA IdP: invalid OIDC metadata: ${parsed.error.message}`)
+    }
+    if (new URL(parsed.data.token_endpoint).protocol !== 'https:') {
+      throw new Error(
+        `XAA IdP: refusing non-HTTPS token endpoint: ${parsed.data.token_endpoint}`,
+      )
+    }
+    return parsed.data
+  } finally {
+    cleanup()
   }
-  const parsed = OpenIdProviderDiscoveryMetadataSchema.safeParse(body)
-  if (!parsed.success) {
-    throw new Error(`XAA IdP: invalid OIDC metadata: ${parsed.error.message}`)
-  }
-  if (new URL(parsed.data.token_endpoint).protocol !== 'https:') {
-    throw new Error(
-      `XAA IdP: refusing non-HTTPS token endpoint: ${parsed.data.token_endpoint}`,
-    )
-  }
-  return parsed.data
 }
 
 /**
@@ -324,30 +343,42 @@ function waitForCallback(
         res.end()
         return
       }
-      const code = parsed.query.code as string | undefined
-      const state = parsed.query.state as string | undefined
-      const err = parsed.query.error as string | undefined
+      const result = validateXaaIdpCallbackParams(
+        {
+          code: parsed.query.code,
+          state: parsed.query.state,
+          error: parsed.query.error,
+          error_description: parsed.query.error_description,
+        },
+        expectedState,
+      )
 
-      if (err) {
-        const desc = parsed.query.error_description as string | undefined
-        const safeErr = xss(err)
-        const safeDesc = desc ? xss(desc) : ''
+      if (result.type === 'state_mismatch') {
+        res.writeHead(400, { 'Content-Type': 'text/html' })
+        res.end('<html><body><h3>State mismatch</h3></body></html>')
+        return
+      }
+
+      if (result.type === 'error') {
+        const safeErr = xss(result.error)
+        const safeDesc = result.errorDescription
+          ? xss(result.errorDescription)
+          : ''
         res.writeHead(400, { 'Content-Type': 'text/html' })
         res.end(
           `<html><body><h3>IdP login failed</h3><p>${safeErr}</p><p>${safeDesc}</p></body></html>`,
         )
-        rejectOnce(new Error(`XAA IdP: ${err}${desc ? ` — ${desc}` : ''}`))
+        rejectOnce(
+          new Error(
+            `XAA IdP: ${result.error}${
+              result.errorDescription ? ` — ${result.errorDescription}` : ''
+            }`,
+          ),
+        )
         return
       }
 
-      if (state !== expectedState) {
-        res.writeHead(400, { 'Content-Type': 'text/html' })
-        res.end('<html><body><h3>State mismatch</h3></body></html>')
-        rejectOnce(new Error('XAA IdP: state mismatch (possible CSRF)'))
-        return
-      }
-
-      if (!code) {
+      if (result.type === 'missing_code') {
         res.writeHead(400, { 'Content-Type': 'text/html' })
         res.end('<html><body><h3>Missing code</h3></body></html>')
         rejectOnce(new Error('XAA IdP: callback missing code'))
@@ -358,7 +389,7 @@ function waitForCallback(
       res.end(
         '<html><body><h3>IdP login complete — you can close this window.</h3></body></html>',
       )
-      resolveOnce(code)
+      resolveOnce(result.code)
     })
 
     server.on('error', (err: NodeJS.ErrnoException) => {
@@ -403,7 +434,14 @@ export async function acquireIdpIdToken(
 ): Promise<string> {
   const { idpIssuer, idpClientId } = opts
 
-  const cached = getCachedIdpIdToken(idpIssuer)
+  // The cached id_token belongs to the namespace the flow began in, like
+  // the client secret read above: another turn may have applied its own
+  // environment while setup was pending, and a read outside the scope
+  // would look in that namespace instead. The read is quick — the browser
+  // wait below stays outside the scope.
+  const cached = await resumeIn(opts.credentialScope, async () =>
+    getCachedIdpIdToken(idpIssuer),
+  )
   if (cached) {
     logMCPDebug('xaa', `Using cached id_token for ${idpIssuer}`)
     return cached
@@ -411,7 +449,7 @@ export async function acquireIdpIdToken(
 
   logMCPDebug('xaa', `No cached id_token for ${idpIssuer}; starting OIDC login`)
 
-  const metadata = await discoverOidc(idpIssuer)
+  const metadata = await discoverOidc(idpIssuer, opts.abortSignal)
   const port = opts.callbackPort ?? (await findAvailablePort())
   const redirectUri = buildRedirectUri(port)
   const state = randomBytes(32).toString('base64url')
@@ -456,14 +494,25 @@ export async function acquireIdpIdToken(
     authorizationCode,
     codeVerifier,
     redirectUri,
-    fetchFn: (url, init) =>
-      // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-      fetch(url, {
-        ...init,
-        signal: AbortSignal.timeout(IDP_REQUEST_TIMEOUT_MS),
-      }),
+    // The login's signal and the timeout cover the whole exchange, body
+    // included: it is read before cleanup and handed back buffered.
+    fetchFn: async (url, init) => {
+      const { signal, cleanup } = createCombinedAbortSignal(init?.signal ?? undefined, {
+        signalB: opts.abortSignal,
+        timeoutMs: IDP_REQUEST_TIMEOUT_MS,
+      })
+      try {
+        // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+        const response = await fetch(url, { ...init, signal })
+        // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+        return new Response(response.body && (await response.arrayBuffer()), response)
+      } finally {
+        cleanup()
+      }
+    },
   })
-  if (!tokens.id_token) {
+  const idToken = tokens.id_token
+  if (!idToken) {
     throw new Error(
       'XAA IdP: token response missing id_token (check scope=openid)',
     )
@@ -472,16 +521,31 @@ export async function acquireIdpIdToken(
   // Prefer the id_token's own exp claim; fall back to expires_in.
   // expires_in is for the access_token and may differ from the id_token
   // lifetime. If neither is present, default to 1h.
-  const expFromJwt = jwtExp(tokens.id_token)
+  const expFromJwt = jwtExp(idToken)
   const expiresAt = expFromJwt
     ? expFromJwt * 1000
     : Date.now() + (tokens.expires_in ?? 3600) * 1000
 
-  saveIdpIdToken(idpIssuer, tokens.id_token, expiresAt)
+  // A login cancelled once the exchange has answered still gets here. Caching
+  // its id_token would replace whatever a newer login has cached for this
+  // issuer.
+  if (opts.abortSignal?.aborted) {
+    throw new Error('XAA IdP: login cancelled')
+  }
+  // The user has been to the IdP, and the turn that started the login may
+  // have ended while they were there: the id_token is cached where the login
+  // began (see CredentialScope).
+  await resumeIn(opts.credentialScope, async () => {
+    // Cancellation can also arrive while the scope waits for another turn.
+    if (opts.abortSignal?.aborted) {
+      throw new Error('XAA IdP: login cancelled')
+    }
+    saveIdpIdToken(idpIssuer, idToken, expiresAt)
+  })
   logMCPDebug(
     'xaa',
     `Cached id_token for ${idpIssuer} (expires ${new Date(expiresAt).toISOString()})`,
   )
 
-  return tokens.id_token
+  return idToken
 }

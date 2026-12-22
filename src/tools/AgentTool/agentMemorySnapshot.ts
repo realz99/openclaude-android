@@ -26,10 +26,10 @@ type SyncedMeta = z.infer<ReturnType<typeof syncedMetaSchema>>
 
 /**
  * Returns the path to the snapshot directory for an agent in the current project.
- * e.g., <cwd>/.claude/agent-memory-snapshots/<agentType>/
+ * e.g., <cwd>/.openclaude/agent-memory-snapshots/<agentType>/
  */
 export function getSnapshotDirForAgent(agentType: string): string {
-  return join(getCwd(), '.claude', SNAPSHOT_BASE, agentType)
+  return join(getCwd(), '.openclaude', SNAPSHOT_BASE, agentType)
 }
 
 function getSnapshotJsonPath(agentType: string): string {
@@ -42,7 +42,7 @@ function getSyncedJsonPath(agentType: string, scope: AgentMemoryScope): string {
 
 async function readJsonFile<T>(
   path: string,
-  schema: z.ZodType<T>,
+  schema: Pick<z.ZodType<T>, 'safeParse'>,
 ): Promise<T | null> {
   try {
     const content = await readFile(path, { encoding: 'utf-8' })

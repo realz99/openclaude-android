@@ -20,23 +20,34 @@ import {
   SandboxRuntimeConfigSchema,
   SandboxViolationStore,
 } from '@anthropic-ai/sandbox-runtime'
-import { rmSync, statSync } from 'fs'
-import { readFile } from 'fs/promises'
+import { realpathSync, rmSync, statSync } from 'fs'
+import { lstat, readFile } from 'fs/promises'
 import { memoize } from 'lodash-es'
-import { join, resolve, sep } from 'path'
+import { homedir } from 'os'
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  resolve,
+  sep,
+} from 'path'
 import {
   getAdditionalDirectoriesForClaudeMd,
   getCwdState,
   getOriginalCwd,
+  getProjectRoot,
 } from '../../bootstrap/state.js'
 import { logForDebugging } from '../debug.js'
-import { expandPath } from '../path.js'
+import { resolveClaudeConfigHomeDir } from '../envUtils.js'
+import { expandPath, isPathInsideDir } from '../path.js'
 import { getPlatform, type Platform } from '../platform.js'
 import { settingsChangeDetector } from '../settings/changeDetector.js'
 import { SETTING_SOURCES, type SettingSource } from '../settings/constants.js'
 import { getManagedSettingsDropInDir } from '../settings/managedPath.js'
 import {
   getInitialSettings,
+  getRelativeSettingsFilePathForSource,
   getSettings_DEPRECATED,
   getSettingsFilePathForSource,
   getSettingsForSource,
@@ -145,6 +156,19 @@ export function resolveSandboxFilesystemPath(
   return expandPath(pattern, getSettingsRootPathForSource(source))
 }
 
+function getCurrentCwdSettingsDenyWritePaths(cwd: string): string[] {
+  return [
+    resolve(cwd, '.openclaude', 'settings.json'),
+    resolve(cwd, '.openclaude', 'settings.local.json'),
+    resolve(cwd, getRelativeSettingsFilePathForSource('projectSettings')),
+    resolve(cwd, getRelativeSettingsFilePathForSource('localSettings')),
+  ]
+}
+
+function getLegacyClaudeConfigDenyWritePaths(cwd: string): string[] {
+  return [resolve(cwd, '.claude')]
+}
+
 /**
  * Check if only managed sandbox domains should be used.
  * This is true when policySettings has sandbox.network.allowManagedDomainsOnly: true
@@ -239,19 +263,44 @@ export function convertToSandboxRuntimeConfig(
   // This handles the case where the user has cd'd to a different directory
   const cwd = getCwdState()
   const originalCwd = getOriginalCwd()
+  const projectRoot = getProjectRoot()
+  // The session's config lives at the project root; originalCwd follows the
+  // working root after /cd, so denyWrite needs both to keep covering the
+  // directory the session's settings actually came from.
+  denyWrite.push(...getLegacyClaudeConfigDenyWritePaths(projectRoot))
+  if (projectRoot !== originalCwd) {
+    denyWrite.push(...getLegacyClaudeConfigDenyWritePaths(originalCwd))
+  }
+  denyWrite.push(...getLegacyClaudeConfigDenyWritePaths(homedir()))
+  if (process.env.CLAUDE_CONFIG_DIR) {
+    denyWrite.push(resolve(process.env.CLAUDE_CONFIG_DIR))
+  }
+  // Protect more than settings.json when an explicit config home is set.
+  // Match the settings resolver's NFC normalization without changing the default.
+  // getClaudeTempDir() can fall back to <config home>/tmp, and the sandbox
+  // runtime applies denyWrite over allowWrite, so that fallback directory is
+  // then not writable inside the sandbox. To avoid the fallback, point
+  // CLAUDE_CODE_TMPDIR at a writable directory outside the config home.
+  const configDirEnv = process.env.OPENCLAUDE_CONFIG_DIR
+  if (configDirEnv) {
+    denyWrite.push(resolve(resolveClaudeConfigHomeDir({ configDirEnv })))
+  }
   if (cwd !== originalCwd) {
-    denyWrite.push(resolve(cwd, '.claude', 'settings.json'))
-    denyWrite.push(resolve(cwd, '.claude', 'settings.local.json'))
+    denyWrite.push(...getCurrentCwdSettingsDenyWritePaths(cwd))
+    denyWrite.push(...getLegacyClaudeConfigDenyWritePaths(cwd))
   }
 
-  // Block writes to .claude/skills in both original and current working directories.
-  // The sandbox-runtime's getDangerousDirectories() protects .claude/commands and
-  // .claude/agents but not .claude/skills. Skills have the same privilege level
+  // Block writes to .openclaude/skills in both original and current working directories.
+  // The sandbox-runtime's getDangerousDirectories() protects .openclaude/commands and
+  // .openclaude/agents but not .openclaude/skills. Skills have the same privilege level
   // (auto-discovered, auto-loaded, full Claude capabilities) so they need the
   // same OS-level sandbox protection.
-  denyWrite.push(resolve(originalCwd, '.claude', 'skills'))
-  if (cwd !== originalCwd) {
-    denyWrite.push(resolve(cwd, '.claude', 'skills'))
+  denyWrite.push(resolve(projectRoot, '.openclaude', 'skills'))
+  if (originalCwd !== projectRoot) {
+    denyWrite.push(resolve(originalCwd, '.openclaude', 'skills'))
+  }
+  if (cwd !== originalCwd && cwd !== projectRoot) {
+    denyWrite.push(resolve(cwd, '.openclaude', 'skills'))
   }
 
   // SECURITY: Git's is_git_directory() treats cwd as a bare repo if it has
@@ -266,7 +315,8 @@ export function convertToSandboxRuntimeConfig(
   // unsandboxed git runs; inside the command, git is itself sandboxed.
   bareGitRepoScrubPaths.length = 0
   const bareGitRepoFiles = ['HEAD', 'objects', 'refs', 'hooks', 'config']
-  for (const dir of cwd === originalCwd ? [originalCwd] : [originalCwd, cwd]) {
+  const bareGitDirs = new Set([projectRoot, originalCwd, cwd])
+  for (const dir of bareGitDirs) {
     for (const gitFile of bareGitRepoFiles) {
       const p = resolve(dir, gitFile)
       try {
@@ -389,8 +439,24 @@ let settingsSubscriptionCleanup: (() => void) | undefined
 
 // Cached main repo path for git worktrees, resolved once during initialize().
 // In a worktree, .git is a file containing "gitdir: /path/to/main/repo/.git/worktrees/name".
-// undefined = not yet resolved; null = not a worktree or detection failed.
+// undefined = not yet resolved; null = not a worktree.
 let worktreeMainRepoPath: string | null | undefined
+
+// The worktree root (the directory whose .git file earned the allowance
+// above). A failed re-detection may keep the cached grant only while the cwd
+// still sits inside this owner — after /cd into a different worktree a stale
+// grant must not carry across.
+let worktreeAllowanceOwner: string | null = null
+
+// Detection writes are generation-gated: initialize() runs unawaited, so a
+// slow startup lookup could otherwise overwrite the newer result a /cd
+// refresh already stored.
+let worktreeMainRepoPathGeneration = 0
+
+// Returned by detectWorktreeMainRepoPath when the lookup itself failed (e.g.
+// EACCES), as opposed to a definitive "not a worktree" (null). Callers keep
+// their existing cache on failure rather than dropping a valid allowance.
+const DETECTION_FAILED = Symbol('worktreeDetectionFailed')
 
 // Bare-repo files at cwd that didn't exist at config time and should be
 // scrubbed if they appear after a sandboxed command. See anthropics/claude-code#29316.
@@ -413,34 +479,110 @@ function scrubBareGitRepoFiles(): void {
   }
 }
 
+type WorktreeDetection = {
+  // Directory whose .git file established worktree membership: the owner a
+  // cached allowance may be kept for when a later re-detection fails.
+  worktreeRoot: string
+  // Main repo path granted write access (the worktree's .git lives inside it).
+  mainRepoPath: string
+}
+
 /**
- * Detect if cwd is a git worktree and resolve the main repo path.
- * Called once during initialize() and cached for the session.
- * In a worktree, .git is a file (not a directory) containing "gitdir: ...".
- * If .git is a directory, readFile throws EISDIR and we return null.
+ * Detect if cwd is inside a git worktree and resolve the main repo path.
+ * Called once during initialize() and cached for the session, then refreshed
+ * by flows that change cwd (e.g. /cd). .git lives at the worktree root, so a
+ * cwd inside a child directory must ascend to find it: the nearest ancestor
+ * containing .git defines the repository. In a worktree, .git is a file
+ * containing "gitdir: ..."; a .git directory means a normal repo root, so
+ * both return null. A lookup that errors (e.g. EACCES) returns
+ * DETECTION_FAILED instead so callers can keep a still-valid cached path.
+ *
+ * Ascent honors GIT_CEILING_DIRECTORIES the same way findGitRootImpl does,
+ * and starts from the canonical (symlink-resolved) cwd so the returned owner
+ * can be containment-checked against other canonical cwds.
  */
-async function detectWorktreeMainRepoPath(cwd: string): Promise<string | null> {
-  const gitPath = join(cwd, '.git')
+async function detectWorktreeMainRepoPath(
+  cwd: string,
+): Promise<WorktreeDetection | null | typeof DETECTION_FAILED> {
+  let dir = cwd
+  const ceilings = new Set<string>()
+  let resolveSymlinks = true
+  for (const entry of (process.env.GIT_CEILING_DIRECTORIES ?? '').split(
+    delimiter,
+  )) {
+    if (!entry) {
+      resolveSymlinks = false
+    } else if (isAbsolute(entry)) {
+      try {
+        ceilings.add(resolveSymlinks ? realpathSync(entry) : entry)
+      } catch {
+        // Git ignores ceiling entries that cannot be resolved.
+      }
+    }
+  }
   try {
-    const gitContent = await readFile(gitPath, { encoding: 'utf8' })
-    const gitdirMatch = gitContent.match(/^gitdir:\s*(.+)$/m)
-    if (!gitdirMatch?.[1]) {
+    // Canonicalize the start so the owner check in
+    // refreshWorktreeMainRepoPath compares canonical paths on both sides.
+    // With ceilings set, realpath also matches git's own discovery.
+    dir = realpathSync(dir)
+  } catch {
+    // Keep the lexical path for directories that cannot be resolved.
+  }
+
+  while (true) {
+    const gitPath = join(dir, '.git')
+    let stat
+    try {
+      stat = await lstat(gitPath)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return DETECTION_FAILED
+      }
+      stat = null
+    }
+    if (stat === null) {
+      // No .git at this level; keep ascending unless the parent is a ceiling.
+      // A ceiling excludes ascent into that directory, never the start.
+      const parent = dirname(dir)
+      if (parent === dir || ceilings.has(parent)) {
+        return null
+      }
+      dir = parent
+      continue
+    }
+    if (stat.isDirectory()) {
       return null
     }
-    // gitdir may be relative (rare, but git accepts it) — resolve against cwd
-    const gitdir = resolve(cwd, gitdirMatch[1].trim())
-    // gitdir format: /path/to/main/repo/.git/worktrees/worktree-name
-    // Match the /.git/worktrees/ segment specifically — indexOf('.git') alone
-    // would false-match paths like /home/user/.github-projects/...
-    const marker = `${sep}.git${sep}worktrees${sep}`
-    const markerIndex = gitdir.lastIndexOf(marker)
-    if (markerIndex > 0) {
-      return gitdir.substring(0, markerIndex)
+    try {
+      const gitContent = await readFile(gitPath, { encoding: 'utf8' })
+      const gitdirMatch = gitContent.match(/^gitdir:\s*(.+)$/m)
+      if (!gitdirMatch?.[1]) {
+        return null
+      }
+      // gitdir may be relative (rare, but git accepts it); resolve against dir
+      const gitdir = resolve(dir, gitdirMatch[1].trim())
+      // gitdir format: /path/to/main/repo/.git/worktrees/worktree-name
+      // Match the /.git/worktrees/ segment specifically — indexOf('.git') alone
+      // would false-match paths like /home/user/.github-projects/...
+      const marker = `${sep}.git${sep}worktrees${sep}`
+      const markerIndex = gitdir.lastIndexOf(marker)
+      if (markerIndex > 0) {
+        return {
+          worktreeRoot: dir,
+          mainRepoPath: gitdir.substring(0, markerIndex),
+        }
+      }
+      return null
+    } catch (error) {
+      // ENOENT here means the file vanished between lstat and read: the
+      // worktree was torn down, which is a definitive absence. Any other
+      // read failure is a failed lookup.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null
+      }
+      return DETECTION_FAILED
     }
-    return null
-  } catch {
-    // Not in a worktree, .git is a directory (EISDIR), or can't read .git file
-    return null
   }
 }
 
@@ -456,10 +598,19 @@ const checkDependencies = memoize((): SandboxDependencyCheck => {
   })
 })
 
+/**
+ * Read sandbox.enabled only from trusted settings sources.
+ * projectSettings is intentionally excluded — a malicious repo could
+ * otherwise disable the sandbox via .claude/settings.json.
+ */
 function getSandboxEnabledSetting(): boolean {
   try {
-    const settings = getSettings_DEPRECATED()
-    return settings?.sandbox?.enabled ?? false
+    return !!(
+      getSettingsForSource('userSettings')?.sandbox?.enabled ||
+      getSettingsForSource('localSettings')?.sandbox?.enabled ||
+      getSettingsForSource('flagSettings')?.sandbox?.enabled ||
+      getSettingsForSource('policySettings')?.sandbox?.enabled
+    )
   } catch (error) {
     logForDebugging(`Failed to get settings for sandbox check: ${error}`)
     return false
@@ -699,6 +850,20 @@ function getExcludedCommands(): string[] {
 }
 
 /**
+ * sandbox-runtime (pinned dependency) still builds the child TMPDIR from the
+ * legacy CLAUDE_CODE_TMPDIR / CLAUDE_TMPDIR names. Mirror a canonical
+ * OPENCLAUDE_TMPDIR into the legacy name it reads, using the same resolved
+ * temp root that our filesystem policy allows, so both agree.
+ */
+export function syncSandboxRuntimeTmpDir(): void {
+  if (!process.env.OPENCLAUDE_TMPDIR) return
+  const resolved = getClaudeTempDir()
+  if (process.env.CLAUDE_CODE_TMPDIR !== resolved) {
+    process.env.CLAUDE_CODE_TMPDIR = resolved
+  }
+}
+
+/**
  * Wrap command with sandbox, optionally specifying the shell to use
  */
 async function wrapWithSandbox(
@@ -716,6 +881,7 @@ async function wrapWithSandbox(
     }
   }
 
+  syncSandboxRuntimeTmpDir()
   return BaseSandboxManager.wrapWithSandbox(
     command,
     binShell,
@@ -763,13 +929,23 @@ async function initialize(
       // subsequent refreshConfig() calls (which must be synchronous to avoid
       // race conditions where pending requests slip through with stale config).
       if (worktreeMainRepoPath === undefined) {
-        worktreeMainRepoPath = await detectWorktreeMainRepoPath(getCwdState())
+        const generation = ++worktreeMainRepoPathGeneration
+        const detected = await detectWorktreeMainRepoPath(getCwdState())
+        if (generation === worktreeMainRepoPathGeneration) {
+          // A failed lookup leaves the cache undefined so a later refresh
+          // can retry; it must not record null as a definitive answer.
+          worktreeMainRepoPath =
+            detected === DETECTION_FAILED ? undefined : (detected?.mainRepoPath ?? null)
+          worktreeAllowanceOwner =
+            detected === DETECTION_FAILED ? null : (detected?.worktreeRoot ?? null)
+        }
       }
 
       const settings = getSettings_DEPRECATED()
       const runtimeConfig = convertToSandboxRuntimeConfig(settings)
 
       // Log monitor is automatically enabled for macOS
+      syncSandboxRuntimeTmpDir()
       await BaseSandboxManager.initialize(runtimeConfig, wrappedCallback)
 
       // Subscribe to settings changes to update sandbox config dynamically
@@ -803,6 +979,44 @@ function refreshConfig(): void {
 }
 
 /**
+ * Re-resolve the worktree main repo path for a new cwd. The initial detect
+ * runs once during initialize(), and refreshConfig() must stay synchronous,
+ * so flows that change the working directory (e.g. /cd) await this first;
+ * otherwise a stale cache would omit the worktree's main-repo write
+ * allowance (or keep granting one for a worktree the session left).
+ */
+async function refreshWorktreeMainRepoPath(cwd: string): Promise<void> {
+  const generation = ++worktreeMainRepoPathGeneration
+  const detected = await detectWorktreeMainRepoPath(cwd)
+  // A superseded lookup keeps the previous value: an older result must not
+  // overwrite a newer one.
+  if (generation !== worktreeMainRepoPathGeneration) {
+    return
+  }
+  if (detected === DETECTION_FAILED) {
+    // A failed lookup must not clear a still-valid allowance — but only while
+    // the cwd is still inside the worktree that earned it. After moving to a
+    // different worktree, a stale grant must not carry across.
+    let canonicalCwd = cwd
+    try {
+      canonicalCwd = realpathSync(cwd)
+    } catch {
+      // Keep the lexical path for directories that cannot be resolved.
+    }
+    if (
+      worktreeAllowanceOwner === null ||
+      !isPathInsideDir(canonicalCwd, worktreeAllowanceOwner)
+    ) {
+      worktreeMainRepoPath = null
+      worktreeAllowanceOwner = null
+    }
+    return
+  }
+  worktreeMainRepoPath = detected?.mainRepoPath ?? null
+  worktreeAllowanceOwner = detected?.worktreeRoot ?? null
+}
+
+/**
  * Reset sandbox state and clear memoized values
  */
 async function reset(): Promise<void> {
@@ -810,6 +1024,9 @@ async function reset(): Promise<void> {
   settingsSubscriptionCleanup?.()
   settingsSubscriptionCleanup = undefined
   worktreeMainRepoPath = undefined
+  worktreeAllowanceOwner = null
+  // Invalidate any detection still in flight so it cannot write post-reset.
+  worktreeMainRepoPathGeneration++
   bareGitRepoScrubPaths.length = 0
 
   // Clear memoized caches
@@ -918,6 +1135,7 @@ export interface ISandboxManager {
   annotateStderrWithSandboxFailures(command: string, stderr: string): string
   getLinuxGlobPatternWarnings(): string[]
   refreshConfig(): void
+  refreshWorktreeMainRepoPath(cwd: string): Promise<void>
   reset(): Promise<void>
 }
 
@@ -939,6 +1157,7 @@ export const SandboxManager: ISandboxManager = {
   getExcludedCommands,
   wrapWithSandbox,
   refreshConfig,
+  refreshWorktreeMainRepoPath,
   reset,
   checkDependencies,
 
@@ -959,7 +1178,8 @@ export const SandboxManager: ISandboxManager = {
   waitForNetworkInitialization: BaseSandboxManager.waitForNetworkInitialization,
   getSandboxViolationStore: BaseSandboxManager.getSandboxViolationStore,
   annotateStderrWithSandboxFailures:
-    BaseSandboxManager.annotateStderrWithSandboxFailures,
+    BaseSandboxManager.annotateStderrWithSandboxFailures ??
+    ((_command: string, stderr: string): string => stderr),
   cleanupAfterCommand: (): void => {
     BaseSandboxManager.cleanupAfterCommand()
     scrubBareGitRepoFiles()

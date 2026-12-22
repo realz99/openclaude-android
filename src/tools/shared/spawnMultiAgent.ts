@@ -3,7 +3,6 @@
  * Extracted from TeammateTool to allow reuse by AgentTool.
  */
 
-import React from 'react'
 import {
   getChromeFlagOverride,
   getFlagSettingsPath,
@@ -43,7 +42,6 @@ import {
   TEAMMATE_COMMAND_ENV_VAR,
   TMUX_COMMAND,
 } from '../../utils/swarm/constants.js'
-import { It2SetupPrompt } from '../../utils/swarm/It2SetupPrompt.js'
 import { startInProcessTeammate } from '../../utils/swarm/inProcessRunner.js'
 import {
   type InProcessSpawnConfig,
@@ -129,6 +127,7 @@ export type SpawnTeammateConfig = {
   use_splitpane?: boolean
   plan_mode_required?: boolean
   model?: string
+  modelWasToolSpecified?: boolean
   agent_type?: string
   description?: string
   /** request_id of the API call whose response contained the tool_use that
@@ -146,6 +145,7 @@ type SpawnInput = {
   use_splitpane?: boolean
   plan_mode_required?: boolean
   model?: string
+  modelWasToolSpecified?: boolean
   agent_type?: string
   description?: string
   invokingRequestId?: string
@@ -218,6 +218,8 @@ function buildInheritedCliFlags(options?: {
   // Plan mode takes precedence over bypass permissions for safety
   if (planModeRequired) {
     // Don't inherit bypass permissions when plan mode is required
+  } else if (permissionMode === 'fullAccess') {
+    flags.push('--permission-mode fullAccess')
   } else if (
     permissionMode === 'bypassPermissions' ||
     getSessionBypassPermissionsMode()
@@ -416,6 +418,13 @@ async function handleSpawnSplitPane(
   if (detectionResult.needsIt2Setup && context.setToolJSX) {
     const tmuxAvailable = await isTmuxAvailable()
 
+    // Lazy-import React and It2SetupPrompt — only needed for TUI setup prompt.
+    // This keeps the SDK bundle free of React static imports.
+    const [{ default: React }, { It2SetupPrompt }] = await Promise.all([
+      import('react'),
+      import('../../utils/swarm/It2SetupPrompt.js'),
+    ])
+
     // Show the setup prompt and wait for user decision
     const setupResult = await new Promise<
       'installed' | 'use-tmux' | 'cancelled'
@@ -473,7 +482,7 @@ async function handleSpawnSplitPane(
   // Note: We spawn without a prompt - initial instructions are sent via mailbox
   const binaryPath = getTeammateCommand()
 
-  // Build teammate identity CLI args (replaces CLAUDE_CODE_* env vars)
+  // Build teammate identity CLI args (replaces OPENCLAUDE_* env vars)
   const teammateArgs = [
     `--agent-id ${quote([teammateId])}`,
     `--agent-name ${quote([sanitizedName])}`,
@@ -508,7 +517,7 @@ async function handleSpawnSplitPane(
 
   const flagsStr = inheritedFlags ? ` ${inheritedFlags}` : ''
   // Propagate env vars that teammates need but may not inherit from tmux split-window shells.
-  // Includes CLAUDECODE, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS, and API provider vars.
+  // Includes CLAUDECODE, OPENCLAUDE_EXPERIMENTAL_AGENT_TEAMS, and API provider vars.
   const envStr = buildInheritedEnvVars()
   const spawnCommand = `cd ${quote([workingDir])} && env ${envStr} ${quote([binaryPath])} ${teammateArgs}${flagsStr}`
 
@@ -675,7 +684,7 @@ async function handleSpawnSeparateWindow(
   // Note: We spawn without a prompt - initial instructions are sent via mailbox
   const binaryPath = getTeammateCommand()
 
-  // Build teammate identity CLI args (replaces CLAUDE_CODE_* env vars)
+  // Build teammate identity CLI args (replaces OPENCLAUDE_* env vars)
   const teammateArgs = [
     `--agent-id ${quote([teammateId])}`,
     `--agent-name ${quote([sanitizedName])}`,
@@ -710,7 +719,7 @@ async function handleSpawnSeparateWindow(
 
   const flagsStr = inheritedFlags ? ` ${inheritedFlags}` : ''
   // Propagate env vars that teammates need but may not inherit from tmux split-window shells.
-  // Includes CLAUDECODE, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS, and API provider vars.
+  // Includes CLAUDECODE, OPENCLAUDE_EXPERIMENTAL_AGENT_TEAMS, and API provider vars.
   const envStr = buildInheritedEnvVars()
   const spawnCommand = `cd ${quote([workingDir])} && env ${envStr} ${quote([binaryPath])} ${teammateArgs}${flagsStr}`
 
@@ -909,6 +918,8 @@ async function handleSpawnInProcess(
 
   // Resolve model: 'inherit' → leader's model; undefined → default Opus
   const model = resolveTeammateModel(input.model, getAppState().mainLoopModel)
+  const modelWasToolSpecified =
+    input.modelWasToolSpecified ?? input.model !== undefined
 
   if (!name || !prompt) {
     throw new Error('name and prompt are required for spawn operation')
@@ -985,6 +996,8 @@ async function handleSpawnInProcess(
       prompt,
       description: input.description,
       model,
+      modelWasToolSpecified,
+      subagentType: agent_type,
       agentDefinition,
       teammateContext: result.teammateContext,
       // Strip messages: the teammate never reads toolUseContext.messages

@@ -20,10 +20,12 @@ import {
   runForkedAgent,
 } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
+import { isEnvTruthy } from '../../utils/envUtils.js'
 import { createUserMessage } from '../../utils/messages.js'
 import { getAgentTranscript } from '../../utils/sessionStorage.js'
 
 const SUMMARY_INTERVAL_MS = 30_000
+const SUMMARY_SUPERSEDED_ABORT_REASON = 'agent-summary-superseded'
 
 function buildSummaryPrompt(previousSummary: string | null): string {
   const prevLine = previousSummary
@@ -49,6 +51,9 @@ export function startAgentSummarization(
   cacheSafeParams: CacheSafeParams,
   setAppState: TaskContext['setAppState'],
 ): { stop: () => void } {
+  if (isEnvTruthy(process.env.OPENCLAUDE_DISABLE_AGENT_PROGRESS_SUMMARIES)) {
+    return { stop: () => {} }
+  }
   // Drop forkContextMessages from the closure — runSummary rebuilds it each
   // tick from getAgentTranscript(). Without this, the original fork messages
   // (passed from AgentTool.tsx) are pinned for the lifetime of the timer.
@@ -160,14 +165,16 @@ export function startAgentSummarization(
   }
 
   function stop(): void {
-    logForDebugging(`[AgentSummary] Stopping summarization for ${taskId}`)
+    logForDebugging(
+      `[AgentSummary] Stopping summarization for ${taskId}: ${SUMMARY_SUPERSEDED_ABORT_REASON}`,
+    )
     stopped = true
     if (timeoutId) {
       clearTimeout(timeoutId)
       timeoutId = null
     }
     if (summaryAbortController) {
-      summaryAbortController.abort()
+      summaryAbortController.abort(SUMMARY_SUPERSEDED_ABORT_REASON)
       summaryAbortController = null
     }
   }

@@ -1,5 +1,5 @@
 import { c as _c } from "react-compiler-runtime";
-import { useCallback, useState } from 'react';
+import { useState } from 'react';
 import { setTeleportedSessionInfo } from 'src/bootstrap/state.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from 'src/services/analytics/index.js';
 import type { TeleportRemoteResponse } from 'src/utils/conversationRecovery.js';
@@ -15,7 +15,11 @@ export type TeleportSource = 'cliArg' | 'localCommand';
 export function useTeleportResume(source) {
   const $ = _c(8);
   const [isResuming, setIsResuming] = useState(false);
-  const [error, setError] = useState(null);
+  const [error, setError] = useState<{
+    message: string;
+    formattedMessage: string | undefined;
+    isOperationError: boolean;
+  } | null>(null);
   const [selectedSession, setSelectedSession] = useState(null);
   let t0;
   if ($[0] !== source) {

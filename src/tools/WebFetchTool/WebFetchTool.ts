@@ -1,4 +1,5 @@
 import { z } from 'zod/v4'
+import { PRODUCT_DISPLAY_NAME } from '../../constants/product.js'
 import { buildTool, type ToolDef } from '../../Tool.js'
 import type { PermissionUpdate } from '../../types/permissions.js'
 import { formatFileSize } from '../../utils/format.js'
@@ -20,22 +21,47 @@ import {
   isPreapprovedUrl,
   MAX_MARKDOWN_LENGTH,
 } from './utils.js'
+import { firecrawlScrape } from '../firecrawl/client.js'
+import { isAimlapiWebFetchSelected, scrapeWithAimlapi } from './aimlapiScrape.js'
 
 function isFirecrawlEnabled(): boolean {
-  return Boolean(process.env.FIRECRAWL_API_KEY)
+  return Boolean(process.env.FIRECRAWL_API_KEY) || Boolean(process.env.FIRECRAWL_API_URL)
 }
 
-async function scrapeWithFirecrawl(url: string): Promise<{ markdown: string; bytes: number }> {
-  const { FirecrawlClient } = await import('@mendable/firecrawl-js')
-  const app = new FirecrawlClient({ apiKey: process.env.FIRECRAWL_API_KEY! })
-  const result = await app.scrape(url, { formats: ['markdown'] })
-  const markdown = (result as { markdown?: string }).markdown ?? ''
+async function scrapeWithFirecrawl(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ markdown: string; bytes: number }> {
+  const result = await firecrawlScrape(url, {
+    apiKey: process.env.FIRECRAWL_API_KEY,
+    apiUrl: process.env.FIRECRAWL_API_URL,
+    formats: ['markdown'],
+    signal,
+  })
+  const markdown = result.markdown ?? ''
   return { markdown, bytes: Buffer.byteLength(markdown) }
+}
+
+type PageScraper = (
+  url: string,
+  signal?: AbortSignal,
+) => Promise<{ markdown: string; bytes: number }>
+
+/**
+ * The scraping backend that replaces raw HTTP, if any. AI/ML API runs are
+ * billed per page, so that backend needs the explicit WEB_FETCH_PROVIDER=aimlapi
+ * choice and then wins over a configured Firecrawl key.
+ */
+function getPageScraper(): PageScraper | null {
+  if (isAimlapiWebFetchSelected()) {
+    return (url, signal) => scrapeWithAimlapi(url, { signal })
+  }
+  return isFirecrawlEnabled() ? scrapeWithFirecrawl : null
 }
 
 const inputSchema = lazySchema(() =>
   z.strictObject({
-    url: z.string().url().describe('The URL to fetch content from'),
+    url: z.url().describe('The URL to fetch content from'),
     prompt: z.string().describe('The prompt to run on the fetched content'),
   }),
 )
@@ -85,9 +111,9 @@ export const WebFetchTool = buildTool({
     const { url } = input as { url: string }
     try {
       const hostname = new URL(url).hostname
-      return `Claude wants to fetch content from ${hostname}`
+      return `${PRODUCT_DISPLAY_NAME} wants to fetch content from ${hostname}`
     } catch {
-      return `Claude wants to fetch content from this URL`
+      return `${PRODUCT_DISPLAY_NAME} wants to fetch content from this URL`
     }
   },
   userFacingName() {
@@ -159,7 +185,7 @@ export const WebFetchTool = buildTool({
     if (askRule) {
       return {
         behavior: 'ask',
-        message: `Claude requested permissions to use ${WebFetchTool.name}, but you haven't granted it yet.`,
+        message: `${PRODUCT_DISPLAY_NAME} requested permissions to use ${WebFetchTool.name}, but you haven't granted it yet.`,
         decisionReason: {
           type: 'rule',
           rule: askRule,
@@ -186,7 +212,7 @@ export const WebFetchTool = buildTool({
 
     return {
       behavior: 'ask',
-      message: `Claude requested permissions to use ${WebFetchTool.name}, but you haven't granted it yet.`,
+      message: `${PRODUCT_DISPLAY_NAME} requested permissions to use ${WebFetchTool.name}, but you haven't granted it yet.`,
       suggestions: buildSuggestions(ruleContent),
     }
   },
@@ -223,8 +249,9 @@ ${DESCRIPTION}`
   ) {
     const start = Date.now()
 
-    if (isFirecrawlEnabled()) {
-      const { markdown, bytes } = await scrapeWithFirecrawl(url)
+    const scrapePage = getPageScraper()
+    if (scrapePage) {
+      const { markdown, bytes } = await scrapePage(url, abortController.signal)
       const result = await applyPromptToMarkdown(
         prompt,
         markdown,

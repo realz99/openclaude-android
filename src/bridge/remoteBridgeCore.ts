@@ -4,7 +4,7 @@
  *
  * "Env-less" = no Environments API layer. Distinct from "CCR v2" (the
  * /worker/* transport protocol) — the env-based path (replBridge.ts) can also
- * use CCR v2 transport via CLAUDE_CODE_USE_CCR_V2. This file is about removing
+ * use CCR v2 transport via OPENCLAUDE_USE_CCR_V2. This file is about removing
  * the poll/dispatch layer, not about which transport protocol is underneath.
  *
  * Unlike initBridgeCore (env-based, ~2400 lines), this connects directly
@@ -118,7 +118,10 @@ export type EnvLessBridgeParams = {
   onSetMaxThinkingTokens?: (maxTokens: number | null) => void
   onSetPermissionMode?: (
     mode: PermissionMode,
-  ) => { ok: true } | { ok: false; error: string }
+  ) =>
+    | { ok: true }
+    | { ok: false; error: string }
+    | Promise<{ ok: true } | { ok: false; error: string }>
   onStateChange?: (state: BridgeState, detail?: string) => void
   /**
    * When true, skip opening the SSE read stream — only the CCRClient write
@@ -227,7 +230,7 @@ export async function initEnvLessBridgeCore(
       heartbeatIntervalMs: cfg.heartbeat_interval_ms,
       heartbeatJitterFraction: cfg.heartbeat_jitter_fraction,
       // Per-instance closure — keeps the worker JWT out of
-      // process.env.CLAUDE_CODE_SESSION_ACCESS_TOKEN, which mcp/client.ts
+      // process.env.OPENCLAUDE_SESSION_ACCESS_TOKEN, which mcp/client.ts
       // reads ungatedly and would otherwise send to user-configured ws/http
       // MCP servers. Frozen-at-construction is correct: transport is fully
       // rebuilt on refresh (rebuildTransport below).
@@ -434,8 +437,8 @@ export async function initEnvLessBridgeCore(
               onPermissionResponse(res)
             }
           : undefined,
-        req =>
-          handleServerControlRequest(req, {
+        req => {
+          void handleServerControlRequest(req, {
             transport,
             sessionId,
             onInterrupt,
@@ -443,7 +446,8 @@ export async function initEnvLessBridgeCore(
             onSetMaxThinkingTokens,
             onSetPermissionMode,
             outboundOnly,
-          }),
+          })
+        },
       )
     })
 
@@ -486,7 +490,7 @@ export async function initEnvLessBridgeCore(
     flushGate.start()
     try {
       const seq = transport.getLastSequenceNum()
-      transport.close()
+      await transport.close()
       transport = await createV2ReplTransport({
         sessionUrl: buildCCRv2SdkUrl(fresh.api_base_url, sessionId),
         ingressToken: fresh.worker_jwt,
@@ -502,7 +506,7 @@ export async function initEnvLessBridgeCore(
         // Teardown fired during the async createV2ReplTransport window.
         // Don't wire/connect/schedule — we'd re-arm timers after cancelAll()
         // and fire onInboundMessage into a torn-down bridge.
-        transport.close()
+        await transport.close()
         return
       }
       wireTransportCallbacks()
@@ -713,7 +717,14 @@ export async function initEnvLessBridgeCore(
       }
     }
 
-    transport.close()
+    try {
+      await transport.close()
+    } catch (err) {
+      logForDebugging(
+        `[remote-bridge] Transport close threw during teardown: ${errorMessage(err)}`,
+        { level: 'error' },
+      )
+    }
 
     const archiveStatus: ArchiveTelemetryStatus =
       status === 'no_token'
@@ -925,7 +936,7 @@ import {
 } from './codeSessionApi.js'
 import { getBridgeBaseUrlOverride } from './bridgeConfig.js'
 
-// CLI-side wrapper that applies the CLAUDE_BRIDGE_BASE_URL dev override and
+// CLI-side wrapper that applies the OPENCLAUDE_BRIDGE_BASE_URL dev override and
 // injects the trusted-device token (both are env/GrowthBook reads that the
 // SDK-facing codeSessionApi.ts export must stay free of).
 export async function fetchRemoteCredentials(

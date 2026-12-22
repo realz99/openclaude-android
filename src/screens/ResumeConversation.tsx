@@ -3,7 +3,7 @@ import { feature } from 'bun:bundle';
 import { dirname } from 'path';
 import React from 'react';
 import { useTerminalSize } from 'src/hooks/useTerminalSize.js';
-import { getOriginalCwd, switchSession } from '../bootstrap/state.js';
+import { getProjectRoot, switchSession } from '../bootstrap/state.js';
 import type { Command } from '../commands.js';
 import { LogSelector } from '../components/LogSelector.js';
 import { Spinner } from '../components/Spinner.js';
@@ -29,22 +29,13 @@ import { errorMessage } from '../utils/errors.js';
 import type { FileHistorySnapshot } from '../utils/fileHistory.js';
 import { logError } from '../utils/log.js';
 import { createSystemMessage } from '../utils/messages.js';
-import { computeStandaloneAgentContext, restoreAgentFromSession, restoreWorktreeForResume } from '../utils/sessionRestore.js';
+import { computeStandaloneAgentContext, createForkSessionInfoMessage, restoreAgentFromSession, restoreWorktreeForResume } from '../utils/sessionRestore.js';
 import { adoptResumedSessionFile, enrichLogs, isCustomTitleEnabled, loadAllProjectsMessageLogsProgressive, loadSameRepoMessageLogsProgressive, recordContentReplacement, resetSessionFilePointer, restoreSessionMetadata, type SessionLogResult } from '../utils/sessionStorage.js';
+import type { ModelSetting } from '../utils/model/model.js';
 import type { ThinkingConfig } from '../utils/thinking.js';
-import type { ContentReplacementRecord } from '../utils/toolResultStorage.js';
+import { filterContentReplacementsForMessages, type ContentReplacementRecord } from '../utils/toolResultStorage.js';
 import { REPL } from './REPL.js';
-function parsePrIdentifier(value: string): number | null {
-  const directNumber = parseInt(value, 10);
-  if (!isNaN(directNumber) && directNumber > 0) {
-    return directNumber;
-  }
-  const urlMatch = value.match(/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/);
-  if (urlMatch?.[1]) {
-    return parseInt(urlMatch[1], 10);
-  }
-  return null;
-}
+import { filterResumeLogs } from './resumeFilters.js';
 type Props = {
   commands: Command[];
   worktreePaths: string[];
@@ -53,6 +44,8 @@ type Props = {
   dynamicMcpConfig?: Record<string, ScopedMcpServerConfig>;
   debug: boolean;
   mainThreadAgentDefinition?: AgentDefinition;
+  baseMainLoopModel?: ModelSetting;
+  hasExplicitModelOverride?: boolean;
   autoConnectIdeFlag?: boolean;
   strictMcpConfig?: boolean;
   systemPrompt?: string;
@@ -60,9 +53,10 @@ type Props = {
   initialSearchQuery?: string;
   disableSlashCommands?: boolean;
   forkSession?: boolean;
-  taskListId?: string;
   filterByPr?: boolean | number | string;
   thinkingConfig: ThinkingConfig;
+  fallbackModel?: string;
+  maxTurns?: number;
   onTurnComplete?: (messages: Message[]) => void | Promise<void>;
 };
 export function ResumeConversation({
@@ -73,6 +67,8 @@ export function ResumeConversation({
   dynamicMcpConfig,
   debug,
   mainThreadAgentDefinition,
+  baseMainLoopModel,
+  hasExplicitModelOverride,
   autoConnectIdeFlag,
   strictMcpConfig = false,
   systemPrompt,
@@ -80,9 +76,10 @@ export function ResumeConversation({
   initialSearchQuery,
   disableSlashCommands = false,
   forkSession,
-  taskListId,
   filterByPr,
   thinkingConfig,
+  fallbackModel,
+  maxTurns,
   onTurnComplete
 }: Props): React.ReactNode {
   const {
@@ -109,20 +106,7 @@ export function ResumeConversation({
   // the setLogs updater (keeping it pure per React's contract).
   const logCountRef = React.useRef(0);
   const filteredLogs = React.useMemo(() => {
-    let result = logs.filter(l => !l.isSidechain);
-    if (filterByPr !== undefined) {
-      if (filterByPr === true) {
-        result = result.filter(l_0 => l_0.prNumber !== undefined);
-      } else if (typeof filterByPr === 'number') {
-        result = result.filter(l_1 => l_1.prNumber === filterByPr);
-      } else if (typeof filterByPr === 'string') {
-        const prNumber = parsePrIdentifier(filterByPr);
-        if (prNumber !== null) {
-          result = result.filter(l_2 => l_2.prNumber === prNumber);
-        }
-      }
-    }
-    return result;
+    return filterResumeLogs(logs, filterByPr);
   }, [logs, filterByPr]);
   const isResumeWithRenameEnabled = isCustomTitleEnabled();
   React.useEffect(() => {
@@ -208,7 +192,7 @@ export function ResumeConversation({
           } = require('../tools/AgentTool/loadAgentsDir.js') as typeof import('../tools/AgentTool/loadAgentsDir.js');
           /* eslint-enable @typescript-eslint/no-require-imports */
           getAgentDefinitionsWithOverrides.cache.clear?.();
-          const freshAgentDefs = await getAgentDefinitionsWithOverrides(getOriginalCwd());
+          const freshAgentDefs = await getAgentDefinitionsWithOverrides(getProjectRoot());
           setAppState(prev_0 => ({
             ...prev_0,
             agentDefinitions: {
@@ -226,7 +210,13 @@ export function ResumeConversation({
         await resetSessionFilePointer();
         restoreCostStateForSession(result_3.sessionId);
       } else if (forkSession && result_3.contentReplacements?.length) {
-        await recordContentReplacement(result_3.contentReplacements);
+        result_3.contentReplacements = filterContentReplacementsForMessages(result_3.messages, result_3.contentReplacements);
+        if (result_3.contentReplacements.length) {
+          await recordContentReplacement(result_3.contentReplacements);
+        }
+      }
+      if (forkSession) {
+        result_3.messages.push(createForkSessionInfoMessage(result_3.sessionId ?? log_0.sessionId));
       }
       const {
         agentDefinition: resolvedAgentDef
@@ -298,7 +288,7 @@ export function ResumeConversation({
     return <CrossProjectMessage command={crossProjectCommand} />;
   }
   if (resumeData) {
-    return <REPL debug={debug} commands={commands} initialTools={initialTools} initialMessages={resumeData.messages} initialFileHistorySnapshots={resumeData.fileHistorySnapshots} initialContentReplacements={resumeData.contentReplacements} initialAgentName={resumeData.agentName} initialAgentColor={resumeData.agentColor} mcpClients={mcpClients} dynamicMcpConfig={dynamicMcpConfig} strictMcpConfig={strictMcpConfig} systemPrompt={systemPrompt} appendSystemPrompt={appendSystemPrompt} mainThreadAgentDefinition={resumeData.mainThreadAgentDefinition} autoConnectIdeFlag={autoConnectIdeFlag} disableSlashCommands={disableSlashCommands} taskListId={taskListId} thinkingConfig={thinkingConfig} onTurnComplete={onTurnComplete} />;
+    return <REPL debug={debug} commands={commands} initialTools={initialTools} initialMessages={resumeData.messages} initialFileHistorySnapshots={resumeData.fileHistorySnapshots} initialContentReplacements={resumeData.contentReplacements} initialAgentName={resumeData.agentName} initialAgentColor={resumeData.agentColor} mcpClients={mcpClients} dynamicMcpConfig={dynamicMcpConfig} strictMcpConfig={strictMcpConfig} systemPrompt={systemPrompt} appendSystemPrompt={appendSystemPrompt} mainThreadAgentDefinition={resumeData.mainThreadAgentDefinition} baseMainLoopModel={baseMainLoopModel} hasExplicitModelOverride={hasExplicitModelOverride} autoConnectIdeFlag={autoConnectIdeFlag} disableSlashCommands={disableSlashCommands} thinkingConfig={thinkingConfig} fallbackModel={fallbackModel} maxTurns={maxTurns} onTurnComplete={onTurnComplete} />;
   }
   if (loading) {
     return <Box>

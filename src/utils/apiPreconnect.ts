@@ -24,25 +24,33 @@
  */
 
 import { getOauthConfig } from '../constants/oauth.js'
+import { createCombinedAbortSignal } from './combinedAbortSignal.js'
 import { isEnvTruthy } from './envUtils.js'
-import { getAPIProvider } from './model/providers.js'
+import {
+  type APIProvider,
+  getAPIProvider,
+  isFirstPartyAnthropicBaseUrl,
+} from './model/providers.js'
 
 let fired = false
 
-export function preconnectAnthropicApi(): void {
+export function preconnectAnthropicApi(
+  apiProvider: APIProvider = getAPIProvider(),
+): void {
   if (fired) return
   fired = true
 
   // Third-party providers should not warm a connection to Anthropic.
-  if (getAPIProvider() !== 'firstParty') {
+  if (apiProvider !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) {
     return
   }
 
   // Skip if using a cloud provider — different endpoint + auth
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_GEMINI_VERTEX) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_FOUNDRY)
   ) {
     return
   }
@@ -53,8 +61,8 @@ export function preconnectAnthropicApi(): void {
     process.env.HTTP_PROXY ||
     process.env.http_proxy ||
     process.env.ANTHROPIC_UNIX_SOCKET ||
-    process.env.CLAUDE_CODE_CLIENT_CERT ||
-    process.env.CLAUDE_CODE_CLIENT_KEY
+    process.env.OPENCLAUDE_CLIENT_CERT ||
+    process.env.OPENCLAUDE_CLIENT_KEY
   ) {
     return
   }
@@ -69,9 +77,14 @@ export function preconnectAnthropicApi(): void {
   // for keep-alive pool reuse immediately after headers arrive. 10s timeout
   // so a slow network doesn't hang the process; abort is fine since the real
   // request will handshake fresh if needed.
+  const { signal, cleanup } = createCombinedAbortSignal(undefined, {
+    timeoutMs: 10_000,
+  })
   // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
   void fetch(baseUrl, {
     method: 'HEAD',
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => {})
+    signal,
+  })
+    .catch(() => {})
+    .finally(cleanup)
 }

@@ -1,7 +1,6 @@
 import { c as _c } from "react-compiler-runtime";
 import { diffWordsWithSpace, type StructuredPatchHunk } from 'diff';
 import * as React from 'react';
-import { useMemo } from 'react';
 import type { ThemeName } from 'src/utils/theme.js';
 import { stringWidth } from '../../ink/stringWidth.js';
 import { Box, NoSelect, Text, useTheme, wrapText } from '../../ink.js';
@@ -407,9 +406,11 @@ function formatDiff(lines: string[], startingLineNumber: number, width: number, 
       // so the visual continuity (solid red/green bar) is unchanged.
       return <Box key={key} flexDirection="row">
           <NoSelect fromLeftEdge>
-            <Text color={overrideTheme ? 'text' : undefined} backgroundColor={bgColor} dimColor={dim || type === 'nochange'}>
+            {/* Line numbers always dim (mirrors color-diff addLineNumber) so
+                the gutter recedes; the +/- sigil keeps full intensity. */}
+            <Text color={overrideTheme ? 'text' : undefined} backgroundColor={bgColor} dimColor={true}>
               {lineNumStr}
-              {sigil}
+              <Text dimColor={dim || type === 'nochange'}>{sigil}</Text>
             </Text>
           </NoSelect>
           <Text color={overrideTheme ? 'text' : undefined} backgroundColor={bgColor} dimColor={dim}>

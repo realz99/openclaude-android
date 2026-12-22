@@ -189,7 +189,7 @@ export async function refreshOAuthToken(
     // Routine refreshes satisfy both, so we cut ~7M req/day fleet-wide.
     //
     // Checking secure storage (not just config) matters for the
-    // CLAUDE_CODE_OAUTH_REFRESH_TOKEN re-login path: installOAuthTokens runs
+    // OPENCLAUDE_OAUTH_REFRESH_TOKEN re-login path: installOAuthTokens runs
     // performLogout() AFTER we return, wiping secure storage. If we returned
     // null for subscriptionType here, saveOAuthTokensIfNeeded would persist
     // null ?? (wiped) ?? null = null, and every future refresh would see the
@@ -448,15 +448,37 @@ export async function getOrganizationUUID(): Promise<string | null> {
  * Populate the OAuth account info if it has not already been cached in config.
  * @returns Whether or not the oauth account info was populated.
  */
+function hasCompleteOAuthAccountInfo(): boolean {
+  const oauthAccount = getGlobalConfig().oauthAccount
+  return Boolean(
+    oauthAccount &&
+      oauthAccount.billingType !== undefined &&
+      oauthAccount.accountCreatedAt !== undefined &&
+      oauthAccount.subscriptionCreatedAt !== undefined,
+  )
+}
+
+export function shouldRefreshOAuthAccountInfo({
+  hasCompleteAccountInfo,
+  isClaudeAiSubscriber,
+  hasProfileScope,
+}: {
+  hasCompleteAccountInfo: boolean
+  isClaudeAiSubscriber: boolean
+  hasProfileScope: boolean
+}): boolean {
+  return !hasCompleteAccountInfo && isClaudeAiSubscriber && hasProfileScope
+}
+
 export async function populateOAuthAccountInfoIfNeeded(): Promise<boolean> {
   // Check env vars first (synchronous, no network call needed).
   // SDK callers like Cowork can provide account info directly, which also
   // eliminates the race condition where early telemetry events lack account info.
   // NB: If/when adding additional SDK-relevant functionality requiring _other_ OAuth account properties,
   // please reach out to #proj-cowork so the team can add additional env var fallbacks.
-  const envAccountUuid = process.env.CLAUDE_CODE_ACCOUNT_UUID
-  const envUserEmail = process.env.CLAUDE_CODE_USER_EMAIL
-  const envOrganizationUuid = process.env.CLAUDE_CODE_ORGANIZATION_UUID
+  const envAccountUuid = process.env.OPENCLAUDE_ACCOUNT_UUID
+  const envUserEmail = process.env.OPENCLAUDE_USER_EMAIL
+  const envOrganizationUuid = process.env.OPENCLAUDE_ORGANIZATION_UUID
   const hasEnvVars = Boolean(
     envAccountUuid && envUserEmail && envOrganizationUuid,
   )
@@ -470,19 +492,20 @@ export async function populateOAuthAccountInfoIfNeeded(): Promise<boolean> {
     }
   }
 
-  // Wait for any in-flight token refresh to complete first, since
-  // refreshOAuthToken already fetches and stores profile info
-  await checkAndRefreshOAuthTokenIfNeeded()
-
-  const config = getGlobalConfig()
   if (
-    (config.oauthAccount &&
-      config.oauthAccount.billingType !== undefined &&
-      config.oauthAccount.accountCreatedAt !== undefined &&
-      config.oauthAccount.subscriptionCreatedAt !== undefined) ||
-    !isClaudeAISubscriber() ||
-    !hasProfileScope()
+    !shouldRefreshOAuthAccountInfo({
+      hasCompleteAccountInfo: hasCompleteOAuthAccountInfo(),
+      isClaudeAiSubscriber: isClaudeAISubscriber(),
+      hasProfileScope: hasProfileScope(),
+    })
   ) {
+    return false
+  }
+
+  // Wait for any in-flight token refresh to complete first, since
+  // refreshOAuthToken already fetches and stores profile info.
+  await checkAndRefreshOAuthTokenIfNeeded()
+  if (hasCompleteOAuthAccountInfo()) {
     return false
   }
 

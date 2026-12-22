@@ -7,8 +7,9 @@ import type {
 import { randomUUID } from 'crypto'
 import type { QuerySource } from 'src/constants/querySource.js'
 import { logEvent } from 'src/services/analytics/index.js'
-import { getContentText } from 'src/utils/messages.js'
+import { HOOK_STOPPED_MESSAGE, getContentText } from 'src/utils/messages.js'
 import {
+  type Command,
   findCommand,
   getCommandName,
   isBridgeSafeCommand,
@@ -97,6 +98,7 @@ export async function processUserInput({
   querySource,
   canUseTool,
   skipSlashCommands,
+  slashCommandOverride,
   bridgeOrigin,
   isMeta,
   skipAttachments,
@@ -125,6 +127,7 @@ export async function processUserInput({
    * trigger local slash commands or skills.
    */
   skipSlashCommands?: boolean
+  slashCommandOverride?: Command
   /**
    * When true, slash commands matching isBridgeSafeCommand() execute even
    * though skipSlashCommands is set. See QueuedCommand.bridgeOrigin.
@@ -168,6 +171,7 @@ export async function processUserInput({
     isMeta,
     skipAttachments,
     preExpansionInput,
+    slashCommandOverride,
   )
   queryCheckpoint('query_process_user_input_base_end')
 
@@ -212,11 +216,12 @@ export async function processUserInput({
     // prompt in context.
     if (hookResult.preventContinuation) {
       const message = hookResult.stopReason
-        ? `Operation stopped by hook: ${hookResult.stopReason}`
-        : 'Operation stopped by hook'
+        ? `${HOOK_STOPPED_MESSAGE}: ${hookResult.stopReason}`
+        : HOOK_STOPPED_MESSAGE
       result.messages.push(
         createUserMessage({
           content: message,
+          isLocalNotice: true,
         }),
       )
       result.shouldQuery = false
@@ -296,6 +301,7 @@ async function processUserInputBase(
   isMeta?: boolean,
   skipAttachments?: boolean,
   preExpansionInput?: string,
+  slashCommandOverride?: Command,
 ): Promise<ProcessUserInputBaseResult> {
   let inputString: string | null = null
   let precedingInputBlocks: ContentBlockParam[] = []
@@ -438,7 +444,7 @@ async function processUserInputBase(
         const msg = `/${getCommandName(cmd)} isn't available over Remote Control.`
         return {
           messages: [
-            createUserMessage({ content: inputString, uuid }),
+            createUserMessage({ content: inputString, uuid, isLocalNotice: true }),
             createCommandInputMessage(
               `<local-command-stdout>${msg}</local-command-stdout>`,
             ),
@@ -546,6 +552,7 @@ async function processUserInputBase(
       uuid,
       isAlreadyProcessing,
       canUseTool,
+      slashCommandOverride,
     )
     return addImageMetadataMessage(slashResult, imageMetadataTexts)
   }

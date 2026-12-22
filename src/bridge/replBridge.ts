@@ -14,6 +14,7 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
+import { createCombinedAbortSignal } from '../utils/combinedAbortSignal.js'
 import {
   handleIngressMessage,
   handleServerControlRequest,
@@ -191,7 +192,10 @@ export type BridgeCoreParams = {
    */
   onSetPermissionMode?: (
     mode: PermissionMode,
-  ) => { ok: true } | { ok: false; error: string }
+  ) =>
+    | { ok: true }
+    | { ok: false; error: string }
+    | Promise<{ ok: true } | { ok: false; error: string }>
   onStateChange?: (state: BridgeState, detail?: string) => void
   /**
    * Fires on each real user message to flow through writeMessages() until
@@ -454,13 +458,21 @@ export async function initBridgeCore(
       }
     }
   } else {
-    const createdSessionId = await createSession({
-      environmentId,
-      title,
-      gitRepoUrl,
-      branch,
-      signal: AbortSignal.timeout(15_000),
+    const { signal, cleanup } = createCombinedAbortSignal(undefined, {
+      timeoutMs: 15_000,
     })
+    let createdSessionId: string | null
+    try {
+      createdSessionId = await createSession({
+        environmentId,
+        title,
+        gitRepoUrl,
+        branch,
+        signal,
+      })
+    } finally {
+      cleanup()
+    }
 
     if (!createdSessionId) {
       logForDebugging(
@@ -538,7 +550,7 @@ export async function initBridgeCore(
   // Adapter over either HybridTransport (v1: WS reads + POST writes to
   // Session-Ingress) or SSETransport+CCRClient (v2: SSE reads + POST
   // writes to CCR /worker/*). The v1/v2 choice is made in onWorkReceived:
-  // server-driven via secret.use_code_sessions, with CLAUDE_BRIDGE_USE_CCR_V2
+  // server-driven via secret.use_code_sessions, with OPENCLAUDE_BRIDGE_USE_CCR_V2
   // as an ant-dev override.
   let transport: ReplBridgeTransport | null = null
   // Bumped on every onWorkReceived. Captured in createV2ReplTransport's .then()
@@ -614,6 +626,20 @@ export async function initBridgeCore(
     }
   }
 
+  async function closeTransportBestEffort(
+    transportToClose: ReplBridgeTransport,
+    reason: string,
+  ): Promise<void> {
+    try {
+      await transportToClose.close()
+    } catch (err) {
+      logForDebugging(
+        `[bridge:repl] Transport close threw ${reason}: ${errorMessage(err)}`,
+        { level: 'error' },
+      )
+    }
+  }
+
   async function doReconnect(): Promise<boolean> {
     environmentRecreations++
     // Invalidate any in-flight v2 handshake — the environment is being
@@ -640,7 +666,7 @@ export async function initBridgeCore(
       if (seq > lastTransportSequenceNum) {
         lastTransportSequenceNum = seq
       }
-      transport.close()
+      await closeTransportBestEffort(transport, 'during reconnect')
       transport = null
     }
     // Transport is gone — wake the poll loop out of its at-capacity
@@ -761,13 +787,21 @@ export async function initBridgeCore(
     const currentTitle = getCurrentTitle()
 
     // Create a new session on the now-registered environment
-    const newSessionId = await createSession({
-      environmentId,
-      title: currentTitle,
-      gitRepoUrl,
-      branch,
-      signal: AbortSignal.timeout(15_000),
+    const { signal, cleanup } = createCombinedAbortSignal(undefined, {
+      timeoutMs: 15_000,
     })
+    let newSessionId: string | null
+    try {
+      newSessionId = await createSession({
+        environmentId,
+        title: currentTitle,
+        gitRepoUrl,
+        branch,
+        signal,
+      })
+    } finally {
+      cleanup()
+    }
 
     if (!newSessionId) {
       logForDebugging(
@@ -1035,7 +1069,7 @@ export async function initBridgeCore(
     // forwarding prompts → ~25-min dead window observed in daemon logs.
     // Kill the transport + work state so isAtCapacity()=false; the loop
     // fast-polls and picks up the server's re-dispatched work in seconds.
-    onHeartbeatFatal: (err: BridgeFatalError) => {
+    onHeartbeatFatal: async (err: BridgeFatalError) => {
       logForDebugging(
         `[bridge:repl] heartbeatWork fatal (status=${err.status}) — tearing down work item for fast re-dispatch`,
       )
@@ -1044,7 +1078,7 @@ export async function initBridgeCore(
         if (seq > lastTransportSequenceNum) {
           lastTransportSequenceNum = seq
         }
-        transport.close()
+        await closeTransportBestEffort(transport, 'after heartbeat fatal')
         transport = null
       }
       flushGate.drop()
@@ -1074,7 +1108,7 @@ export async function initBridgeCore(
       }
       return { environmentId, environmentSecret }
     },
-    onWorkReceived: (
+    onWorkReceived: async (
       workSessionId: string,
       ingressToken: string,
       workId: string,
@@ -1132,12 +1166,12 @@ export async function initBridgeCore(
       // override for forcing v2 before the server flag is on for your user —
       // requires ccr_v2_compat_enabled server-side or registerWorker 404s.
       //
-      // Kept separate from CLAUDE_CODE_USE_CCR_V2 (the child-SDK transport
+      // Kept separate from OPENCLAUDE_USE_CCR_V2 (the child-SDK transport
       // selector set by sessionRunner/environment-manager) to avoid the
       // inheritance hazard in spawn mode where the parent's orchestrator
       // var would leak into a v1 child.
       const useCcrV2 =
-        serverUseCcrV2 || isEnvTruthy(process.env.CLAUDE_BRIDGE_USE_CCR_V2)
+        serverUseCcrV2 || isEnvTruthy(process.env.OPENCLAUDE_BRIDGE_USE_CCR_V2)
 
       // Auth is the one place v1 and v2 diverge hard:
       //
@@ -1179,7 +1213,10 @@ export async function initBridgeCore(
         if (oldSeq > lastTransportSequenceNum) {
           lastTransportSequenceNum = oldSeq
         }
-        oldTransport.close()
+        await closeTransportBestEffort(
+          oldTransport,
+          'while replacing work transport',
+        )
       }
       // Reset flush state — the old flush (if any) is no longer relevant.
       // Preserve pending messages so they're drained after the new
@@ -1191,7 +1228,7 @@ export async function initBridgeCore(
       // captures transport/currentSessionId so the transport.setOnData
       // callback below doesn't need to thread them through.
       const onServerControlRequest = (request: SDKControlRequest): void =>
-        handleServerControlRequest(request, {
+        void handleServerControlRequest(request, {
           transport,
           sessionId: currentSessionId,
           onInterrupt,
@@ -1390,13 +1427,16 @@ export async function initBridgeCore(
           sessionId: workSessionId,
           initialSequenceNum: lastTransportSequenceNum,
         }).then(
-          t => {
+          async t => {
             // Teardown started while registerWorker was in flight. Teardown
             // saw transport === null and skipped close(); installing now
             // would leak CCRClient heartbeat timers and reset
             // teardownStarted via wireTransport's side effects.
             if (pollController.signal.aborted) {
-              t.close()
+              await closeTransportBestEffort(
+                t,
+                'while discarding aborted CCR v2 transport',
+              )
               return
             }
             // onWorkReceived may have fired again while registerWorker()
@@ -1409,7 +1449,10 @@ export async function initBridgeCore(
               logForDebugging(
                 `[bridge:repl] CCR v2: discarding stale handshake gen=${thisGen} current=${v2Generation}`,
               )
-              t.close()
+              await closeTransportBestEffort(
+                t,
+                'while discarding stale CCR v2 transport',
+              )
               return
             }
             wireTransport(t)
@@ -1648,8 +1691,10 @@ export async function initBridgeCore(
     // log their own success/failure internally.
     await Promise.all([stopWorkP, archiveSession(currentSessionId)])
 
-    teardownTransport?.close()
-    logForDebugging('[bridge:repl] Teardown: transport closed')
+    if (teardownTransport) {
+      await closeTransportBestEffort(teardownTransport, 'during teardown')
+      logForDebugging('[bridge:repl] Teardown: transport closed')
+    }
 
     await api.deregisterEnvironment(environmentId).catch((err: unknown) => {
       logForDebugging(
@@ -1872,7 +1917,7 @@ async function startWorkPollLoop({
     ingressToken: string,
     workId: string,
     useCodeSessions: boolean,
-  ) => void
+  ) => Promise<void>
   /** Called when the environment has been deleted. Returns new credentials or null. */
   onEnvironmentLost?: () => Promise<{
     environmentId: string
@@ -1915,7 +1960,7 @@ async function startWorkPollLoop({
    * ~10-minute dead window before recovery). When omitted, falls back to
    * the backoff sleep to avoid a tight poll+heartbeat loop.
    */
-  onHeartbeatFatal?: (err: BridgeFatalError) => void
+  onHeartbeatFatal?: (err: BridgeFatalError) => Promise<void>
 }): Promise<void> {
   const MAX_ENVIRONMENT_RECREATIONS = 3
 
@@ -2043,7 +2088,7 @@ async function startWorkPollLoop({
                   // for the server's re-dispatched work item. Without
                   // the hook, backoff to avoid tight poll+heartbeat loop.
                   if (onHeartbeatFatal) {
-                    onHeartbeatFatal(err)
+                    await onHeartbeatFatal(err)
                     logForDebugging(
                       `[bridge:repl:heartbeat] Fatal (status=${err.status}), work state cleared — fast-polling for re-dispatch`,
                     )
@@ -2177,7 +2222,7 @@ async function startWorkPollLoop({
           continue
         }
 
-        onWorkReceived(
+        await onWorkReceived(
           workSessionId,
           secret.session_ingress_token,
           work.id,

@@ -24,17 +24,31 @@ import {
 import { logError } from '../../utils/log.js'
 import {
   getRuleBehaviorDescription,
+  type PermissionAskDecision,
   type PermissionDecisionReason,
   type PermissionResult,
 } from '../../utils/permissions/PermissionResult.js'
-import { checkRuleBasedPermissions } from '../../utils/permissions/permissions.js'
+import {
+  checkPlanModePermissions,
+  checkRuleBasedPermissions,
+  hasPermissionsToUseTool,
+  samePermissionAskConstraint,
+  suppressPromptIfConfigured,
+} from '../../utils/permissions/permissions.js'
 import { formatError } from '../../utils/toolErrors.js'
+import { getAutoFixConfig } from '../autoFix/autoFixConfig.js'
+import { shouldRunAutoFix, buildAutoFixContext } from '../autoFix/autoFixHook.js'
+import { runAutoFixCheck } from '../autoFix/autoFixRunner.js'
+
+// Track auto-fix retry count per query chain to enforce maxRetries cap.
+// Key: queryChainId (or 'default'), Value: number of auto-fix attempts used.
+const autoFixRetryCount = new Map<string, number>()
 import { isMcpTool } from '../mcp/utils.js'
 import type { McpServerType, MessageUpdateLazy } from './toolExecution.js'
 
 export type PostToolUseHooksResult<Output> =
   | MessageUpdateLazy<AttachmentMessage | ProgressMessage<HookProgress>>
-  | { updatedMCPToolOutput: Output }
+  | { updatedToolOutput: Output }
 
 export async function* runPostToolUseHooks<Input extends AnyObject, Output>(
   toolUseContext: ToolUseContext,
@@ -142,11 +156,36 @@ export async function* runPostToolUseHooks<Input extends AnyObject, Output>(
           }
         }
 
-        // If hooks provided updatedMCPToolOutput, yield it if this is an MCP tool
-        if (result.updatedMCPToolOutput && isMcpTool(tool)) {
-          toolOutput = result.updatedMCPToolOutput as Output
+        // Generic updatedToolOutput applies to every tool. The legacy
+        // MCP-only alias remains accepted only for MCP tools. Hooks execute
+        // concurrently, so the last yielded replacement wins downstream.
+        const replacement = result.updatedToolOutput !== undefined
+          ? result.updatedToolOutput
+          : isMcpTool(tool)
+            ? result.updatedMCPToolOutput
+            : undefined
+        if (replacement !== undefined) {
+          const outputSchema = tool.outputSchema
+          if (outputSchema) {
+            const parsedOutput = outputSchema.safeParse(replacement)
+            if (!parsedOutput.success) {
+              const issues = parsedOutput.error.issues
+                .map(issue => {
+                  const path = issue.path.length > 0 ? issue.path.join('.') : '<root>'
+                  return `  - ${path}: ${issue.message}`
+                })
+                .join('\n')
+              throw new Error(
+                `PostToolUse hook replacement output for ${tool.name} failed output schema validation:\n${issues}`,
+              )
+            }
+            toolOutput = parsedOutput.data as Output
+          } else {
+            // Schema-less tools have no local output contract to validate against.
+            toolOutput = replacement as Output
+          }
           yield {
-            updatedMCPToolOutput: toolOutput,
+            updatedToolOutput: toolOutput,
           }
         }
       } catch (error) {
@@ -185,6 +224,69 @@ export async function* runPostToolUseHooks<Input extends AnyObject, Output>(
         }
       }
     }
+
+    // Auto-fix: run lint/test if configured for this tool
+    const autoFixSettings = toolUseContext.getAppState().settings
+    const autoFixConfig = getAutoFixConfig(
+      autoFixSettings && typeof autoFixSettings === 'object' && 'autoFix' in autoFixSettings
+        ? (autoFixSettings as Record<string, unknown>).autoFix
+        : undefined,
+    )
+    if (shouldRunAutoFix(tool.name, autoFixConfig) && autoFixConfig) {
+      // Enforce maxRetries cap to prevent unbounded auto-fix loops.
+      // Uses queryChainId to scope the counter to the current conversation turn.
+      const chainKey = (toolUseContext.queryTracking?.chainId as string) ?? 'default'
+      const currentRetries = autoFixRetryCount.get(chainKey) ?? 0
+
+      if (currentRetries >= autoFixConfig.maxRetries) {
+        // Max retries reached — skip auto-fix and let the user know
+        yield {
+          message: createAttachmentMessage({
+            type: 'hook_additional_context',
+            content: [
+              `<auto_fix_feedback>\nAUTO-FIX: Maximum retry limit (${autoFixConfig.maxRetries}) reached. ` +
+              `Skipping further auto-fix attempts. Please review the errors manually.\n</auto_fix_feedback>`,
+            ],
+            hookName: `AutoFix:${tool.name}`,
+            toolUseID,
+            hookEvent: 'PostToolUse',
+          }),
+        }
+      } else {
+        try {
+          // ToolUseContext options don't declare cwd; read it defensively
+          // (no caller sets it today — falls back to process.cwd()).
+          const cwd =
+            (toolUseContext.options as { cwd?: string } | undefined)?.cwd ??
+            process.cwd()
+          const autoFixResult = await runAutoFixCheck({
+            lint: autoFixConfig.lint,
+            test: autoFixConfig.test,
+            timeout: autoFixConfig.timeout,
+            cwd,
+            signal: toolUseContext.abortController.signal,
+          })
+          const autoFixContext = buildAutoFixContext(autoFixResult)
+          if (autoFixContext) {
+            autoFixRetryCount.set(chainKey, currentRetries + 1)
+            yield {
+              message: createAttachmentMessage({
+                type: 'hook_additional_context',
+                content: [autoFixContext],
+                hookName: `AutoFix:${tool.name}`,
+                toolUseID,
+                hookEvent: 'PostToolUse',
+              }),
+            }
+          } else {
+            // Lint/test passed — reset the retry counter for this chain
+            autoFixRetryCount.delete(chainKey)
+          }
+        } catch (autoFixError) {
+          logError(autoFixError)
+        }
+      }
+    }
   } catch (error) {
     logError(error)
   }
@@ -218,6 +320,7 @@ export async function* runPostToolUseFailureHooks<Input extends AnyObject>(
       isInterrupt,
       permissionMode,
       toolUseContext.abortController.signal,
+      undefined,
     )) {
       try {
         // Check if we were aborted during hook execution
@@ -341,8 +444,87 @@ export async function resolveHookPermissionDecision(
   decision: PermissionDecision
   input: Record<string, unknown>
 }> {
+  const enforcePlanMode =
+    toolUseContext.getAppState().toolPermissionContext.mode === 'plan'
+  const shouldEnforcePlanMode = () =>
+    enforcePlanMode ||
+    toolUseContext.getAppState().toolPermissionContext.mode === 'plan'
   const requiresInteraction = tool.requiresUserInteraction?.()
   const requireCanUseTool = toolUseContext.requireCanUseTool
+  const callCanUseToolWithPlanGuard = async (
+    candidateInput: Record<string, unknown>,
+    forceDecision?: PermissionAskDecision,
+    remainingRuleApprovalReplays = 1,
+  ): Promise<{ decision: PermissionDecision; input: Record<string, unknown> }> => {
+    let candidateRuleDecision: Awaited<
+      ReturnType<typeof checkRuleBasedPermissions>
+    > = null
+    if (shouldEnforcePlanMode()) {
+      candidateRuleDecision = await checkRuleBasedPermissions(
+        tool,
+        candidateInput,
+        toolUseContext,
+      )
+      if (candidateRuleDecision?.behavior === 'deny') {
+        return { decision: candidateRuleDecision, input: candidateInput }
+      }
+    }
+    const candidatePlanModeDecision = await checkPlanModePermissions(
+      tool,
+      candidateInput,
+      toolUseContext,
+      enforcePlanMode,
+    )
+    if (candidatePlanModeDecision) {
+      return { decision: candidatePlanModeDecision, input: candidateInput }
+    }
+    const decision = await canUseTool(
+      tool,
+      candidateInput,
+      toolUseContext,
+      assistantMessage,
+      toolUseID,
+      forceDecision,
+    )
+    const finalInput =
+      decision.behavior === 'deny'
+        ? candidateInput
+        : (decision.updatedInput ?? candidateInput)
+    if (decision.behavior !== 'deny') {
+      const finalRuleDecision = shouldEnforcePlanMode()
+        ? await checkRuleBasedPermissions(tool, finalInput, toolUseContext)
+        : null
+      if (finalRuleDecision?.behavior === 'deny') {
+        return { decision: finalRuleDecision, input: finalInput }
+      }
+      const planModeDecision = await checkPlanModePermissions(
+        tool,
+        finalInput,
+        toolUseContext,
+        enforcePlanMode,
+      )
+      if (planModeDecision) {
+        return { decision: planModeDecision, input: finalInput }
+      }
+      if (
+        finalRuleDecision?.behavior === 'ask' &&
+        !samePermissionAskConstraint(candidateRuleDecision, finalRuleDecision)
+      ) {
+        if (remainingRuleApprovalReplays === 0) {
+          return {
+            decision: suppressPromptIfConfigured(tool, finalRuleDecision),
+            input: finalInput,
+          }
+        }
+        return callCanUseToolWithPlanGuard(
+          finalInput,
+          undefined,
+          remainingRuleApprovalReplays - 1,
+        )
+      }
+    }
+    return { decision, input: finalInput }
+  }
 
   if (hookPermissionResult?.behavior === 'allow') {
     const hookInput = hookPermissionResult.updatedInput ?? input
@@ -357,16 +539,7 @@ export async function resolveHookPermissionDecision(
       logForDebugging(
         `Hook approved tool use for ${tool.name}, but canUseTool is required`,
       )
-      return {
-        decision: await canUseTool(
-          tool,
-          hookInput,
-          toolUseContext,
-          assistantMessage,
-          toolUseID,
-        ),
-        input: hookInput,
-      }
+      return callCanUseToolWithPlanGuard(hookInput)
     }
 
     // Hook allow skips the interactive prompt, but deny/ask rules still apply.
@@ -375,6 +548,24 @@ export async function resolveHookPermissionDecision(
       hookInput,
       toolUseContext,
     )
+    if (ruleCheck?.behavior === 'deny') {
+      logForDebugging(
+        `Hook approved tool use for ${tool.name}, but deny rule overrides: ${ruleCheck.message}`,
+      )
+      return { decision: ruleCheck, input: hookInput }
+    }
+    const planModeDecision = await checkPlanModePermissions(
+      tool,
+      hookInput,
+      toolUseContext,
+      enforcePlanMode,
+    )
+    if (planModeDecision) {
+      logForDebugging(
+        `Hook approved tool use for ${tool.name}, but plan mode denied it`,
+      )
+      return { decision: planModeDecision, input: hookInput }
+    }
     if (ruleCheck === null) {
       logForDebugging(
         interactionSatisfied
@@ -383,26 +574,11 @@ export async function resolveHookPermissionDecision(
       )
       return { decision: hookPermissionResult, input: hookInput }
     }
-    if (ruleCheck.behavior === 'deny') {
-      logForDebugging(
-        `Hook approved tool use for ${tool.name}, but deny rule overrides: ${ruleCheck.message}`,
-      )
-      return { decision: ruleCheck, input: hookInput }
-    }
     // ask rule — dialog required despite hook approval
     logForDebugging(
       `Hook approved tool use for ${tool.name}, but ask rule requires prompt`,
     )
-    return {
-      decision: await canUseTool(
-        tool,
-        hookInput,
-        toolUseContext,
-        assistantMessage,
-        toolUseID,
-      ),
-      input: hookInput,
-    }
+    return callCanUseToolWithPlanGuard(hookInput)
   }
 
   if (hookPermissionResult?.behavior === 'deny') {
@@ -411,25 +587,45 @@ export async function resolveHookPermissionDecision(
   }
 
   // No hook decision or 'ask' — normal permission flow, possibly with
-  // forceDecision so the dialog shows the hook's ask message.
-  const forceDecision =
-    hookPermissionResult?.behavior === 'ask' ? hookPermissionResult : undefined
+  // forceDecision so the dialog shows the hook's ask message. Full Access
+  // skips hook ask prompts, while still preserving rule/tool denies.
+  const isFullAccessMode =
+    !shouldEnforcePlanMode() &&
+    toolUseContext.getAppState().toolPermissionContext.mode === 'fullAccess'
   const askInput =
     hookPermissionResult?.behavior === 'ask' &&
     hookPermissionResult.updatedInput
       ? hookPermissionResult.updatedInput
       : input
-  return {
-    decision: await canUseTool(
+  if (hookPermissionResult?.behavior === 'ask' && isFullAccessMode) {
+    const fullAccessDecision = await hasPermissionsToUseTool(
       tool,
       askInput,
       toolUseContext,
       assistantMessage,
       toolUseID,
-      forceDecision,
-    ),
-    input: askInput,
+    )
+    return {
+      decision: fullAccessDecision,
+      // deny decisions carry no updatedInput
+      input:
+        fullAccessDecision.behavior === 'deny'
+          ? askInput
+          : (fullAccessDecision.updatedInput ?? askInput),
+    }
   }
+  const forceDecision =
+    hookPermissionResult?.behavior === 'ask' ? hookPermissionResult : undefined
+  const planModeDecision = await checkPlanModePermissions(
+    tool,
+    askInput,
+    toolUseContext,
+    enforcePlanMode,
+  )
+  if (planModeDecision) {
+    return { decision: planModeDecision, input: askInput }
+  }
+  return callCanUseToolWithPlanGuard(askInput, forceDecision)
 }
 
 export async function* runPreToolUseHooks(

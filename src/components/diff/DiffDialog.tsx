@@ -1,6 +1,6 @@
 import { c as _c } from "react-compiler-runtime";
 import type { StructuredPatchHunk } from 'diff';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
 import { useRegisterOverlay } from '../../context/overlayContext.js';
 import { type DiffData, useDiffData } from '../../hooks/useDiffData.js';
@@ -141,7 +141,7 @@ export function DiffDialog(t0) {
     t8 = $[15];
   }
   useEffect(t7, t8);
-  useRegisterOverlay("diff-dialog");
+  useRegisterOverlay("diff-dialog", true);
   let t10;
   let t9;
   if ($[16] !== sources.length || $[17] !== viewMode) {

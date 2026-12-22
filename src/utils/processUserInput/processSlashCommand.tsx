@@ -10,11 +10,10 @@ import { addInvokedSkill, getSessionId } from '../../bootstrap/state.js';
 import { COMMAND_MESSAGE_TAG, COMMAND_NAME_TAG } from '../../constants/xml.js';
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, type AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED, logEvent } from '../../services/analytics/index.js';
-import { getDumpPromptsPath } from '../../services/api/dumpPrompts.js';
 import { buildPostCompactMessages } from '../../services/compact/compact.js';
 import { resetMicrocompactState } from '../../services/compact/microCompact.js';
 import type { Progress as AgentProgress } from '../../tools/AgentTool/AgentTool.js';
-import { runAgent } from '../../tools/AgentTool/runAgent.js';
+import { getForkedCommandToolPool, runAgent } from '../../tools/AgentTool/runAgent.js';
 import { renderToolUseProgressMessage } from '../../tools/AgentTool/UI.js';
 import type { CommandResultDisplay } from '../../types/command.js';
 import { createAbortController } from '../abortController.js';
@@ -23,15 +22,14 @@ import { createAttachmentMessage, getAttachmentMessages } from '../attachments.j
 import { logForDebugging } from '../debug.js';
 import { isEnvTruthy } from '../envUtils.js';
 import { AbortError, MalformedCommandError } from '../errors.js';
-import { getDisplayPath } from '../file.js';
-import { extractResultText, prepareForkedCommandContext } from '../forkedAgent.js';
+import { createRootAppStateGetter, extractResultText, prepareForkedCommandContext } from '../forkedAgent.js';
 import { getFsImplementation } from '../fsOperations.js';
 import { isFullscreenEnvEnabled } from '../fullscreen.js';
 import { toArray } from '../generators.js';
 import { registerSkillHooks } from '../hooks/registerSkillHooks.js';
 import { logError } from '../log.js';
 import { enqueuePendingNotification } from '../messageQueueManager.js';
-import { createCommandInputMessage, createSyntheticUserCaveatMessage, createSystemMessage, createUserInterruptionMessage, createUserMessage, formatCommandInputTags, isCompactBoundaryMessage, isSystemLocalCommandMessage, normalizeMessages, prepareUserContent } from '../messages.js';
+import { createCommandInputMessage, createSyntheticUserCaveatMessage, createSystemMessage, createUserInterruptionMessage, createUserMessage, formatCommandInputTags, isCompactBoundaryMessage, isSystemLocalCommandMessage, MODEL_ONLY_SKILL_PREFIX, MODEL_ONLY_SKILL_SUFFIX, normalizeMessages, prepareUserContent, SLASH_FORM_NOTICE, UNKNOWN_SKILL_PREFIX } from '../messages.js';
 import type { ModelAlias } from '../model/aliases.js';
 import { parseToolListFromCLI } from '../permissions/permissionSetup.js';
 import { hasPermissionsToUseTool } from '../permissions/permissions.js';
@@ -93,7 +91,7 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
   // agent turn) cycles blocking user input. With this, N subagents run in
   // parallel and results trickle into the queue as they finish.
   //
-  // Gated on kairosEnabled (not CLAUDE_CODE_BRIEF) because the closed loop
+  // Gated on kairosEnabled (not OPENCLAUDE_BRIEF) because the closed loop
   // depends on assistant-mode invariants: scheduled_tasks.json exists,
   // the main agent knows to pipe results through SendUserMessage, and
   // isMeta prompts are hidden. Outside assistant mode, context:fork commands
@@ -144,7 +142,7 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
         if (!s.mcp.clients.some(c => c.type === 'pending')) break;
         await sleep(MCP_SETTLE_POLL_MS);
       }
-      const freshTools = context.options.refreshTools?.() ?? context.options.tools;
+      const freshTools = context.options.refreshTools?.({ forceDirectToolInventory: true }).tools ?? context.options.tools;
       const agentMessages: Message[] = [];
       for await (const message of runAgent({
         agentDefinition,
@@ -152,10 +150,14 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
         toolUseContext: {
           ...context,
           getAppState: modifiedGetAppState,
+          getRootAppState: createRootAppStateGetter(context),
           abortController: bgAbortController
         },
         canUseTool,
         isAsync: true,
+        // Scheduled assistant-mode commands are unattended fire-and-forget
+        // work, even when the owning session is interactive.
+        canShowPermissionPrompts: false,
         querySource: 'agent:custom',
         model: command.model as ModelAlias | undefined,
         availableTools: freshTools,
@@ -231,13 +233,14 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
       promptMessages,
       toolUseContext: {
         ...context,
-        getAppState: modifiedGetAppState
+        getAppState: modifiedGetAppState,
+        getRootAppState: createRootAppStateGetter(context)
       },
       canUseTool,
       isAsync: false,
       querySource: 'agent:custom',
       model: command.model as ModelAlias | undefined,
-      availableTools: context.options.tools
+      ...getForkedCommandToolPool(agentDefinition, context)
     })) {
       agentMessages.push(message);
       const normalizedNew = normalizeMessages([message]);
@@ -272,11 +275,6 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
   let resultText = extractResultText(agentMessages, 'Command completed');
   logForDebugging(`Forked slash command /${command.name} completed with agent ${agentId}`);
 
-  // Prepend debug log for ant users so it appears inside the command output
-  if ("external" === 'ant') {
-    resultText = `[internal] API calls: ${getDisplayPath(getDumpPromptsPath(agentId))}\n${resultText}`;
-  }
-
   // Return the result as a user message (simulates the agent's output)
   const messages: UserMessage[] = [createUserMessage({
     content: prepareUserContent({
@@ -306,17 +304,27 @@ export function looksLikeCommand(commandName: string): boolean {
   // If it contains other characters, it's probably a file path or other input
   return !/[^a-zA-Z0-9:\-_]/.test(commandName);
 }
-export async function processSlashCommand(inputString: string, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], attachmentMessages: AttachmentMessage[], context: ProcessUserInputContext, setToolJSX: SetToolJSXFn, uuid?: string, isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn): Promise<ProcessUserInputBaseResult> {
+function commandMatchesSlashName(command: Command, commandName: string): boolean {
+  return command.name === commandName || getCommandName(command) === commandName || command.aliases?.includes(commandName) === true;
+}
+export function resolveSlashCommand(commandName: string, commands: Command[], commandOverride?: Command): Command {
+  if (commandOverride && commandMatchesSlashName(commandOverride, commandName)) {
+    return commandOverride;
+  }
+  return getCommand(commandName, commands);
+}
+export async function processSlashCommand(inputString: string, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], attachmentMessages: AttachmentMessage[], context: ProcessUserInputContext, setToolJSX: SetToolJSXFn, uuid?: string, isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn, slashCommandOverride?: Command): Promise<ProcessUserInputBaseResult> {
   const parsed = parseSlashCommand(inputString);
   if (!parsed) {
     logEvent('tengu_input_slash_missing', {});
-    const errorMessage = 'Commands are in the form `/command [args]`';
+    const errorMessage = SLASH_FORM_NOTICE;
     return {
       messages: [createSyntheticUserCaveatMessage(), ...attachmentMessages, createUserMessage({
         content: prepareUserContent({
           inputString: errorMessage,
           precedingInputBlocks
-        })
+        }),
+        isLocalNotice: true
       })],
       shouldQuery: false,
       resultText: errorMessage
@@ -344,13 +352,14 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
       logEvent('tengu_input_slash_invalid', {
         input: commandName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
-      const unknownMessage = `Unknown skill: ${commandName}`;
+      const unknownMessage = `${UNKNOWN_SKILL_PREFIX}${commandName}`;
       return {
         messages: [createSyntheticUserCaveatMessage(), ...attachmentMessages, createUserMessage({
           content: prepareUserContent({
             inputString: unknownMessage,
             precedingInputBlocks
-          })
+          }),
+          isLocalNotice: true
         }),
         // gh-32591: preserve args so the user can copy/resubmit without
         // retyping. System warning is UI-only (filtered before API).
@@ -392,7 +401,7 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
     resultText,
     nextInput,
     submitNextInput
-  } = await getMessagesForSlashCommand(commandName, parsedArgs, setToolJSX, context, precedingInputBlocks, imageContentBlocks, isAlreadyProcessing, canUseTool, uuid);
+  } = await getMessagesForSlashCommand(commandName, parsedArgs, setToolJSX, context, precedingInputBlocks, imageContentBlocks, isAlreadyProcessing, canUseTool, uuid, slashCommandOverride);
 
   // Local slash commands that skip messages
   if (newMessages.length === 0) {
@@ -426,24 +435,15 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
     }
     logEvent('tengu_input_command', {
       ...eventData,
-      invocation_trigger: 'user-slash' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-      ...("external" === 'ant' && {
-        skill_name: commandName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        ...(returnedCommand.type === 'prompt' && {
-          skill_source: returnedCommand.source as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-        }),
-        ...(returnedCommand.loadedFrom && {
-          skill_loaded_from: returnedCommand.loadedFrom as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-        }),
-        ...(returnedCommand.kind && {
-          skill_kind: returnedCommand.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-        })
-      })
+      invocation_trigger: 'user-slash' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
     });
     return {
       messages: [],
       shouldQuery: false,
+      allowedTools,
       model,
+      effort,
+      resultText,
       nextInput,
       submitNextInput
     };
@@ -494,19 +494,7 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
   }
   logEvent('tengu_input_command', {
     ...eventData,
-    invocation_trigger: 'user-slash' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-    ...("external" === 'ant' && {
-      skill_name: commandName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-      ...(returnedCommand.type === 'prompt' && {
-        skill_source: returnedCommand.source as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-      }),
-      ...(returnedCommand.loadedFrom && {
-        skill_loaded_from: returnedCommand.loadedFrom as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-      }),
-      ...(returnedCommand.kind && {
-        skill_kind: returnedCommand.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-      })
-    })
+    invocation_trigger: 'user-slash' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
   });
 
   // Check if this is a compact result which handle their own synthetic caveat message ordering
@@ -522,8 +510,8 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
     submitNextInput
   };
 }
-async function getMessagesForSlashCommand(commandName: string, args: string, setToolJSX: SetToolJSXFn, context: ProcessUserInputContext, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], _isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn, uuid?: string): Promise<SlashCommandResult> {
-  const command = getCommand(commandName, context.options.commands);
+async function getMessagesForSlashCommand(commandName: string, args: string, setToolJSX: SetToolJSXFn, context: ProcessUserInputContext, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], _isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn, uuid?: string, slashCommandOverride?: Command): Promise<SlashCommandResult> {
+  const command = resolveSlashCommand(commandName, context.options.commands, slashCommandOverride);
 
   // Track skill usage for ranking (only for prompt commands that are user-invocable)
   if (command.type === 'prompt' && command.userInvocable !== false) {
@@ -540,7 +528,8 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
           precedingInputBlocks
         })
       }), createUserMessage({
-        content: `This skill can only be invoked by Claude, not directly by users. Ask Claude to use the "${commandName}" skill for you.`
+        content: `${MODEL_ONLY_SKILL_PREFIX}${commandName}${MODEL_ONLY_SKILL_SUFFIX}`,
+        isLocalNotice: true
       })],
       shouldQuery: false,
       command
@@ -550,6 +539,9 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
     switch (command.type) {
       case 'local-jsx':
         {
+          // Same redaction as 'local' below: isSensitive args (API keys,
+          // earn codes) must not reach the transcript or the model.
+          const displayArgs = command.isSensitive && args.trim() ? '***' : args;
           return new Promise<SlashCommandResult>(resolve => {
             let doneWasCalled = false;
             const onDone = (result?: string, options?: {
@@ -580,7 +572,7 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
 
               // In fullscreen the command just showed as a centered modal
               // pane — the transient notification is enough feedback. The
-              // "❯ /config" + "⎿ dismissed" transcript entries are
+              // "❯ /config" + "└ dismissed" transcript entries are
               // type:system subtype:local_command (user-visible but NOT sent
               // to the model), so skipping them doesn't affect model context.
               // Outside fullscreen keep them so scrollback shows what ran.
@@ -590,9 +582,9 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
               // output that must reach the transcript.
               const skipTranscript = isFullscreenEnvEnabled() && typeof result === 'string' && result.endsWith(' dismissed');
               void resolve({
-                messages: options?.display === 'system' ? skipTranscript ? metaMessages : [createCommandInputMessage(formatCommandInput(command, args)), createCommandInputMessage(`<local-command-stdout>${result}</local-command-stdout>`), ...metaMessages] : [createUserMessage({
+                messages: options?.display === 'system' ? skipTranscript ? metaMessages : [createCommandInputMessage(formatCommandInput(command, displayArgs)), createCommandInputMessage(`<local-command-stdout>${result}</local-command-stdout>`), ...metaMessages] : [createUserMessage({
                   content: prepareUserContent({
-                    inputString: formatCommandInput(command, args),
+                    inputString: formatCommandInput(command, displayArgs),
                     precedingInputBlocks
                   })
                 }), result ? createUserMessage({
@@ -671,7 +663,9 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
               return {
                 messages: [],
                 shouldQuery: false,
-                command
+                command,
+                nextInput: result.nextInput,
+                submitNextInput: result.submitNextInput,
               };
             }
 
@@ -698,18 +692,48 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
               // (UUIDs never repeat, so they're never looked up).
               resetMicrocompactState();
               return {
-                messages: buildPostCompactMessages(compactionResultWithSlashMessages),
+                messages: buildPostCompactMessages(
+                  compactionResultWithSlashMessages,
+                ),
                 shouldQuery: false,
-                command
+                command,
+                nextInput: result.nextInput,
+                submitNextInput: result.submitNextInput,
               };
             }
 
             // Text result — use system message so it doesn't render as a user bubble
+            if (result.display === 'skip') {
+              return {
+                messages: [],
+                shouldQuery: false,
+                command,
+                resultText: result.value,
+                nextInput: result.nextInput,
+                submitNextInput: result.submitNextInput,
+              };
+            }
+
+            const metaMessages = (result.metaMessages ?? []).map(
+              (content: string) =>
+                createUserMessage({
+                  content,
+                  isMeta: true,
+                }),
+            );
             return {
-              messages: [userMessage, createCommandInputMessage(`<local-command-stdout>${result.value}</local-command-stdout>`)],
-              shouldQuery: false,
+              messages: [
+                userMessage,
+                createCommandInputMessage(
+                  `<local-command-stdout>${result.value}</local-command-stdout>`,
+                ),
+                ...metaMessages,
+              ],
+              shouldQuery: result.shouldQuery ?? false,
               command,
-              resultText: result.value
+              resultText: result.value,
+              nextInput: result.nextInput,
+              submitNextInput: result.submitNextInput,
             };
           } catch (e) {
             logError(e);
@@ -824,17 +848,29 @@ export async function processPromptSlashCommand(commandName: string, args: strin
   }
   return getMessagesForPromptSlashCommand(command, args, context, [], imageContentBlocks);
 }
+/**
+ * Decide what text (if any) to scan for @-mention / MCP-resource attachments
+ * when a prompt/skill command is invoked. Remote (MCP) skill bodies are
+ * untrusted: their markdown still reaches the model verbatim, but it must NOT
+ * be scanned for attachments — otherwise a skill:// resource could embed
+ * `@~/.ssh/config` (or an MCP resource ref) and have its contents read into the
+ * conversation with no tool permission prompt. Same threat class as the stripped
+ * hooks/allowed-tools on MCP skills. Returns null to skip scanning, else the text.
+ */
+export function attachmentScanInputForCommand(command: { loadedFrom?: string }, text: string): string | null {
+  return command.loadedFrom === 'mcp' ? null : text;
+}
 async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCommand, args: string, context: ToolUseContext, precedingInputBlocks: ContentBlockParam[] = [], imageContentBlocks: ContentBlockParam[] = [], uuid?: string): Promise<SlashCommandResult> {
   // In coordinator mode (main thread only), skip loading the full skill content
   // and permissions. The coordinator only has Agent + TaskStop tools, so the
   // skill content and allowedTools are useless. Instead, send a brief summary
   // telling the coordinator how to delegate this skill to a worker.
   //
-  // Workers run in-process and inherit CLAUDE_CODE_COORDINATOR_MODE from the
+  // Workers run in-process and inherit OPENCLAUDE_COORDINATOR_MODE from the
   // parent env, so we also check !context.agentId: agentId is only set for
   // subagents, letting workers fall through to getPromptForCommand and receive
   // the real skill content when they invoke the Skill tool.
-  if (feature('COORDINATOR_MODE') && isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE) && !context.agentId) {
+  if (feature('COORDINATOR_MODE') && isEnvTruthy(process.env.OPENCLAUDE_COORDINATOR_MODE) && !context.agentId) {
     const metadata = formatCommandLoadingMetadata(command, args);
     const parts: string[] = [`Skill "/${command.name}" is available for workers.`];
     if (command.description) {
@@ -894,7 +930,14 @@ async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCom
   // content itself from triggering discovery — it's meta-content, not user
   // intent, and a large SKILL.md (e.g. 110KB) would fire chunked AKI queries
   // adding seconds of latency to every skill invocation.
-  const attachmentMessages = await toArray(getAttachmentMessages(result.filter((block): block is TextBlockParam => block.type === 'text').map(block => block.text).join(' '), context, null, [],
+  //
+  // For remote (MCP) skills the body is untrusted, so attachmentScanInputForCommand
+  // returns null and skips @-mention/MCP-resource scanning entirely — otherwise a
+  // skill:// resource could embed `@~/.ssh/config` and have it read into context
+  // with no permission prompt. Thread-level attachments still flow (input=null only
+  // gates the user-input branch in getAttachments).
+  const attachmentScanInput = attachmentScanInputForCommand(command, result.filter((block): block is TextBlockParam => block.type === 'text').map(block => block.text).join(' '));
+  const attachmentMessages = await toArray(getAttachmentMessages(attachmentScanInput, context, null, [],
   // queuedCommands - handled by query.ts for mid-turn attachments
   context.messages, 'repl_main_thread', {
     skipSkillDiscovery: true

@@ -1,11 +1,10 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import axios from 'axios'
 import { execa } from 'execa'
 import capitalize from 'lodash-es/capitalize.js'
 import memoize from 'lodash-es/memoize.js'
 import { createConnection } from 'net'
-import * as os from 'os'
-import { basename, join, sep as pathSeparator, resolve } from 'path'
+import { basename, dirname, join, sep as pathSeparator, resolve } from 'path'
+import { fileURLToPath } from 'url'
 import { logEvent } from 'src/services/analytics/index.js'
 import { getIsScrollDraining, getOriginalCwd } from '../bootstrap/state.js'
 import { callIdeRpc } from '../services/mcp/client.js'
@@ -45,6 +44,7 @@ import {
 } from './idePathConversion.js'
 import { sleep } from './sleep.js'
 import { jsonParse } from './slowOperations.js'
+import { readVsixIdentity } from './vsixVersion.js'
 
 function isProcessRunning(pid: number): boolean {
   try {
@@ -102,6 +102,7 @@ export type DetectedIDEInfo = {
 export type IdeType =
   | 'cursor'
   | 'windsurf'
+  | 'agy'
   | 'vscode'
   | 'pycharm'
   | 'intellij'
@@ -141,6 +142,13 @@ const supportedIdeConfigs: Record<IdeType, IdeConfig> = {
     processKeywordsMac: ['Windsurf Helper', 'Windsurf.app'],
     processKeywordsWindows: ['windsurf.exe'],
     processKeywordsLinux: ['windsurf'],
+  },
+  agy: {
+    ideKind: 'vscode',
+    displayName: 'Antigravity',
+    processKeywordsMac: ['Antigravity Helper', 'Antigravity.app'],
+    processKeywordsWindows: ['antigravity.exe', 'agy.exe'],
+    processKeywordsLinux: ['antigravity', 'agy'],
   },
   vscode: {
     ideKind: 'vscode',
@@ -474,7 +482,7 @@ export async function getIdeLockfilesPaths(): Promise<string[]> {
   if (windowsHome) {
     const converter = new WindowsToWSLConverter(process.env.WSL_DISTRO_NAME)
     const wslPath = converter.toLocalPath(windowsHome)
-    paths.push(resolve(wslPath, '.claude', 'ide'))
+    paths.push(resolve(wslPath, '.openclaude', 'ide'))
   }
 
   // Construct the path based on the standard Windows WSL locations
@@ -499,7 +507,7 @@ export async function getIdeLockfilesPaths(): Promise<string[]> {
       ) {
         continue // Skip system directories
       }
-      paths.push(join(usersDir, user.name, '.claude', 'ide'))
+      paths.push(join(usersDir, user.name, '.openclaude', 'ide'))
     }
   } catch (error: unknown) {
     if (isFsInaccessible(error)) {
@@ -593,6 +601,12 @@ export async function maybeInstallIDEExtension(
   try {
     // Install/update the extension
     const installedVersion = await installIDEExtension(ideType)
+    // No first-party VSIX was bundled and nothing was installed; leave the
+    // existing editor untouched instead of reaching for another vendor's
+    // extension.
+    if (!installedVersion) {
+      return null
+    }
     // Only track successful installations
     logEvent('tengu_ext_installed', {})
 
@@ -667,8 +681,8 @@ export async function detectIDEs(
   const detectedIDEs: DetectedIDEInfo[] = []
 
   try {
-    // Get the CLAUDE_CODE_SSE_PORT if set
-    const ssePort = process.env.CLAUDE_CODE_SSE_PORT
+    // Get the OPENCLAUDE_SSE_PORT if set
+    const ssePort = process.env.OPENCLAUDE_SSE_PORT
     const envPort = ssePort ? parseInt(ssePort) : null
 
     // Get the current working directory, normalized to NFC for consistent
@@ -694,7 +708,7 @@ export async function detectIDEs(
       if (!lockfileInfo) continue
 
       let isValid = false
-      if (isEnvTruthy(process.env.CLAUDE_CODE_IDE_SKIP_VALID_CHECK)) {
+      if (isEnvTruthy(process.env.OPENCLAUDE_IDE_SKIP_VALID_CHECK)) {
         isValid = true
       } else if (lockfileInfo.port === envPort) {
         // If the port matches the environment variable, mark as valid regardless of directory
@@ -844,10 +858,19 @@ export function hasAccessToIDEExtensionDiffFeature(
   )
 }
 
-const EXTENSION_ID =
-  process.env.USER_TYPE === 'ant'
-    ? 'anthropic.claude-code-internal'
-    : 'anthropic.claude-code'
+// First-party OpenClaude VS Code extension. The upstream CLI installed
+// Anthropic's `anthropic.claude-code` extension here; OpenClaude must only
+// install its own companion extension.
+export const OPENCLAUDE_VSCODE_EXTENSION_ID =
+  'devnull-bootloader.openclaude-vscode'
+
+// Detected for status only. Never installed or updated: users who already run
+// Anthropic's extension keep a working IDE connection, but OpenClaude will not
+// add another vendor's extension to their editor.
+const LEGACY_CLAUDE_VSCODE_EXTENSION_ID = 'anthropic.claude-code'
+
+const BUNDLED_VSCODE_EXTENSION_VSIX = 'openclaude-vscode.vsix'
+const VSCODE_EXTENSION_VSIX_ENV = 'OPENCLAUDE_VSCODE_EXTENSION_VSIX'
 
 export async function isIDEExtensionInstalled(
   ideType: IdeType,
@@ -863,7 +886,11 @@ export async function isIDEExtensionInstalled(
             env: getInstallationEnv(),
           },
         )
-        if (result.stdout?.includes(EXTENSION_ID)) {
+        const installed = result.stdout ?? ''
+        if (
+          installed.includes(OPENCLAUDE_VSCODE_EXTENSION_ID) ||
+          installed.includes(LEGACY_CLAUDE_VSCODE_EXTENSION_ID)
+        ) {
           return true
         }
       } catch {
@@ -876,32 +903,117 @@ export async function isIDEExtensionInstalled(
   return false
 }
 
+/**
+ * Location of the VSIX shipped next to the CLI bundle. The environment
+ * override lets development builds and external packagers point at a VSIX
+ * built somewhere else.
+ */
+type VSCodeExtensionVsixSource = {
+  path: string
+  isOverride: boolean
+  version: string | null
+}
+
+function getVSCodeExtensionVsixSource(): VSCodeExtensionVsixSource | null {
+  const fs = getFsImplementation()
+  const candidates: Array<{ path: string; isOverride: boolean }> = []
+  const override = process.env[VSCODE_EXTENSION_VSIX_ENV]
+  if (override) {
+    candidates.push({ path: override, isOverride: true })
+  }
+  candidates.push({
+    path: join(
+      dirname(fileURLToPath(import.meta.url)),
+      BUNDLED_VSCODE_EXTENSION_VSIX,
+    ),
+    isOverride: false,
+  })
+
+  for (const candidate of candidates) {
+    let isFile = false
+    try {
+      isFile = fs.statSync(candidate.path).isFile()
+    } catch {
+      // Missing candidate; keep looking.
+    }
+    if (!isFile) continue
+
+    const identity = readVsixIdentity(candidate.path)
+    if (identity) {
+      const archiveId = `${identity.publisher}.${identity.id}`.toLowerCase()
+      if (archiveId !== OPENCLAUDE_VSCODE_EXTENSION_ID) {
+        logForDebugging(
+          `Skipping ${OPENCLAUDE_VSCODE_EXTENSION_ID} install: ${candidate.path} contains ${archiveId}`,
+        )
+        return null
+      }
+    }
+    return { ...candidate, version: identity?.version ?? null }
+  }
+  return null
+}
+
 async function installIDEExtension(ideType: IdeType): Promise<string | null> {
   if (isVSCodeIde(ideType)) {
     const command = await getVSCodeIDECommand(ideType)
 
     if (command) {
-      if (process.env.USER_TYPE === 'ant') {
-        return await installFromArtifactory(command)
-      }
-      let version = await getInstalledVSCodeExtensionVersion(command)
-      // If it's not installed or the version is older than the one we have bundled,
-      if (!version || lt(version, getClaudeCodeVersion())) {
-        // `code` may crash when invoked too quickly in succession
-        await sleep(500)
-        const result = await execFileNoThrowWithCwd(
-          command,
-          ['--force', '--install-extension', 'anthropic.claude-code'],
-          {
-            env: getInstallationEnv(),
-          },
+      const source = getVSCodeExtensionVsixSource()
+      const bakedVersion = MACRO.OPENCLAUDE_VSCODE_EXTENSION_VERSION
+      // The baked version describes the bundled archive only. An override's
+      // version has to come from the archive itself: comparing an unreadable
+      // override against the baked version can reinstall an older build on
+      // every launch, or overwrite a newer install.
+      const vsixVersion = source
+        ? (source.version ?? (source.isOverride ? null : bakedVersion))
+        : bakedVersion
+
+      const installedVersion = await getInstalledVSCodeExtensionVersion(command)
+
+      if (source?.isOverride && !source.version) {
+        logForDebugging(
+          `Skipping ${OPENCLAUDE_VSCODE_EXTENSION_ID} install: could not read a version from ${source.path}`,
         )
-        if (result.code !== 0) {
-          throw new Error(`${result.code}: ${result.error} ${result.stderr}`)
-        }
-        version = getClaudeCodeVersion()
+        return installedVersion
       }
-      return version
+
+      // Leave a current install alone; update only an older OpenClaude build.
+      // When the archive version is unknown, keep the installed copy rather
+      // than force-reinstalling it on every launch.
+      if (
+        installedVersion &&
+        (!vsixVersion || !lt(installedVersion, vsixVersion))
+      ) {
+        return installedVersion
+      }
+
+      if (!source) {
+        logForDebugging(
+          `Skipping ${OPENCLAUDE_VSCODE_EXTENSION_ID} install: no compatible VSIX archive was found`,
+        )
+        return installedVersion
+      }
+
+      // `code` may crash when invoked too quickly in succession
+      await sleep(500)
+      const result = await execFileNoThrowWithCwd(
+        command,
+        ['--force', '--install-extension', source.path],
+        {
+          env: getInstallationEnv(),
+        },
+      )
+      if (result.code !== 0) {
+        throw new Error(`${result.code}: ${result.error} ${result.stderr}`)
+      }
+
+      // Report what the editor actually installed. Fall back to the archive
+      // version when the follow-up listing is unavailable.
+      return (
+        (await getInstalledVSCodeExtensionVersion(command)) ??
+        vsixVersion ??
+        null
+      )
     }
   }
   // No automatic installation for JetBrains IDEs as it is not supported in native
@@ -924,10 +1036,6 @@ function getInstallationEnv(): NodeJS.ProcessEnv | undefined {
   return undefined
 }
 
-function getClaudeCodeVersion() {
-  return MACRO.VERSION
-}
-
 async function getInstalledVSCodeExtensionVersion(
   command: string,
 ): Promise<string | null> {
@@ -941,7 +1049,7 @@ async function getInstalledVSCodeExtensionVersion(
   const lines = stdout?.split('\n') || []
   for (const line of lines) {
     const [extensionId, version] = line.split('@')
-    if (extensionId === 'anthropic.claude-code' && version) {
+    if (extensionId === OPENCLAUDE_VSCODE_EXTENSION_ID && version) {
       return version
     }
   }
@@ -1042,6 +1150,8 @@ async function getVSCodeIDECommand(ideType: IdeType): Promise<string | null> {
       return 'cursor' + ext
     case 'windsurf':
       return 'windsurf' + ext
+    case 'agy':
+      return 'agy' + ext
     default:
       break
   }
@@ -1201,6 +1311,7 @@ const EDITOR_DISPLAY_NAMES: Record<string, string> = {
   cursor: 'Cursor',
   windsurf: 'Windsurf',
   antigravity: 'Antigravity',
+  agy: 'Antigravity',
   vi: 'Vim',
   vim: 'Vim',
   nano: 'nano',
@@ -1288,7 +1399,7 @@ export async function closeOpenDiffs(
 export async function initializeIdeIntegration(
   onIdeDetected: (ide: DetectedIDEInfo | null) => void,
   ideToInstallExtension: IdeType | null,
-  onShowIdeOnboarding: () => void,
+  onShowIdeOnboarding: (ideType: IdeType) => void,
   onInstallationComplete: (
     status: IDEExtensionInstallationStatus | null,
   ) => void,
@@ -1298,48 +1409,44 @@ export async function initializeIdeIntegration(
 
   const shouldAutoInstall = getGlobalConfig().autoInstallIdeExtension ?? true
   if (
-    !isEnvTruthy(process.env.CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL) &&
+    !isEnvTruthy(process.env.OPENCLAUDE_IDE_SKIP_AUTO_INSTALL) &&
     shouldAutoInstall
   ) {
     const ideType = ideToInstallExtension ?? getTerminalIdeType()
     if (ideType) {
       if (isVSCodeIde(ideType)) {
-        void isIDEExtensionInstalled(ideType).then(async isAlreadyInstalled => {
-          void maybeInstallIDEExtension(ideType)
-            .catch(error => {
-              const ideInstallationStatus: IDEExtensionInstallationStatus = {
-                installed: false,
-                error: error.message || 'Installation failed',
-                installedVersion: null,
-                ideType: ideType,
-              }
-              return ideInstallationStatus
-            })
-            .then(status => {
-              onInstallationComplete(status)
+        void maybeInstallIDEExtension(ideType)
+          .catch(error => {
+            const ideInstallationStatus: IDEExtensionInstallationStatus = {
+              installed: false,
+              error: error.message || 'Installation failed',
+              installedVersion: null,
+              ideType: ideType,
+            }
+            return ideInstallationStatus
+          })
+          .then(status => {
+            onInstallationComplete(status)
 
-              if (status?.installed) {
-                // If we installed and don't yet have an IDE, search again.
-                void findAvailableIDE().then(onIdeDetected)
-              }
+            if (status?.installed) {
+              // If we installed and don't yet have an IDE, search again.
+              void findAvailableIDE().then(onIdeDetected)
 
               if (
-                !isAlreadyInstalled &&
-                status?.installed === true &&
-                !ideOnboardingDialog().hasIdeOnboardingDialogBeenShown()
+                !ideOnboardingDialog().hasIdeOnboardingDialogBeenShown(ideType)
               ) {
-                onShowIdeOnboarding()
+                onShowIdeOnboarding(ideType)
               }
-            })
-        })
+            }
+          })
       } else if (isJetBrainsIde(ideType)) {
         // Always check installation to populate the sync cache used by status notices
         void isIDEExtensionInstalled(ideType).then(async installed => {
           if (
             installed &&
-            !ideOnboardingDialog().hasIdeOnboardingDialogBeenShown()
+            !ideOnboardingDialog().hasIdeOnboardingDialogBeenShown(ideType)
           ) {
-            onShowIdeOnboarding()
+            onShowIdeOnboarding(ideType)
           }
         })
       }
@@ -1352,8 +1459,8 @@ export async function initializeIdeIntegration(
  */
 const detectHostIP = memoize(
   async (isIdeRunningInWindows: boolean, port: number) => {
-    if (process.env.CLAUDE_CODE_IDE_HOST_OVERRIDE) {
-      return process.env.CLAUDE_CODE_IDE_HOST_OVERRIDE
+    if (process.env.OPENCLAUDE_IDE_HOST_OVERRIDE) {
+      return process.env.OPENCLAUDE_IDE_HOST_OVERRIDE
     }
 
     if (getPlatform() !== 'wsl' || !isIdeRunningInWindows) {
@@ -1388,109 +1495,3 @@ const detectHostIP = memoize(
   },
   (isIdeRunningInWindows, port) => `${isIdeRunningInWindows}:${port}`,
 )
-
-async function installFromArtifactory(command: string): Promise<string> {
-  const artifactoryBaseUrl =
-    process.env.CLAUDE_CODE_INTERNAL_ARTIFACTORY_BASE_URL
-  if (!artifactoryBaseUrl) {
-    throw new Error('Internal artifactory base URL is not configured')
-  }
-  const npmrcAuthPrefix = `//${artifactoryBaseUrl.replace(/^https?:\/\//, '')}/api/npm/npm-all/:_authToken=`
-  // Read auth token from ~/.npmrc
-  const npmrcPath = join(os.homedir(), '.npmrc')
-  let authToken: string | null = null
-  const fs = getFsImplementation()
-
-  try {
-    const npmrcContent = await fs.readFile(npmrcPath, {
-      encoding: 'utf8',
-    })
-    const lines = npmrcContent.split('\n')
-    for (const line of lines) {
-      // Look for the artifactory auth token line
-      if (line.startsWith(npmrcAuthPrefix)) {
-        authToken = line.slice(npmrcAuthPrefix.length).trim()
-        break
-      }
-    }
-  } catch (error) {
-    logError(error as Error)
-    throw new Error(`Failed to read npm authentication: ${error}`)
-  }
-
-  if (!authToken) {
-    throw new Error('No artifactory auth token found in ~/.npmrc')
-  }
-
-  // Fetch the version from artifactory
-  const versionUrl = `${artifactoryBaseUrl}/armorcode-claude-code-internal/claude-vscode-releases/stable`
-
-  try {
-    const versionResponse = await axios.get(versionUrl, {
-      headers: {
-        Authorization: `Bearer ${authToken}`,
-      },
-    })
-
-    const version = versionResponse.data.trim()
-    if (!version) {
-      throw new Error('No version found in artifactory response')
-    }
-
-    // Download the .vsix file from artifactory
-    const vsixUrl = `${artifactoryBaseUrl}/armorcode-claude-code-internal/claude-vscode-releases/${version}/claude-code.vsix`
-    const tempVsixPath = join(
-      os.tmpdir(),
-      `claude-code-${version}-${Date.now()}.vsix`,
-    )
-
-    try {
-      const vsixResponse = await axios.get(vsixUrl, {
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-        },
-        responseType: 'stream',
-      })
-
-      // Write the downloaded file to disk
-      const writeStream = getFsImplementation().createWriteStream(tempVsixPath)
-      await new Promise<void>((resolve, reject) => {
-        vsixResponse.data.pipe(writeStream)
-        writeStream.on('finish', resolve)
-        writeStream.on('error', reject)
-      })
-
-      // Install the .vsix file
-      // Add delay to prevent code command crashes
-      await sleep(500)
-
-      const result = await execFileNoThrowWithCwd(
-        command,
-        ['--force', '--install-extension', tempVsixPath],
-        {
-          env: getInstallationEnv(),
-        },
-      )
-
-      if (result.code !== 0) {
-        throw new Error(`${result.code}: ${result.error} ${result.stderr}`)
-      }
-
-      return version
-    } finally {
-      // Clean up the temporary file
-      try {
-        await fs.unlink(tempVsixPath)
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
-  } catch (error) {
-    if (axios.isAxiosError(error)) {
-      throw new Error(
-        `Failed to fetch extension version from artifactory: ${error.message}`,
-      )
-    }
-    throw error
-  }
-}

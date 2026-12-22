@@ -1,7 +1,7 @@
 import { c as _c } from "react-compiler-runtime";
 import { relative } from 'path';
 import * as React from 'react';
-import { Suspense, use, useMemo } from 'react';
+import { Suspense, use } from 'react';
 import { Box, NoSelect, Text } from '../../../ink.js';
 import type { NotebookCellType, NotebookContent } from '../../../types/notebook.js';
 import { intersperse } from '../../../utils/array.js';
@@ -31,7 +31,7 @@ type InnerProps = {
   width: number;
   promise: Promise<NotebookContent | null>;
 };
-export function NotebookEditToolDiff(props) {
+export function NotebookEditToolDiff(props: Props) {
   const $ = _c(5);
   let t0;
   if ($[0] !== props.notebook_path) {
@@ -61,7 +61,7 @@ function _temp2() {
 function _temp(content) {
   return safeParseJSON(content) as NotebookContent | null;
 }
-function NotebookEditToolDiffInner(t0) {
+function NotebookEditToolDiffInner(t0: InnerProps) {
   const $ = _c(34);
   const {
     notebook_path,

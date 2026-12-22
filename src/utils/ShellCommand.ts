@@ -1,8 +1,15 @@
-import type { ChildProcess } from 'child_process'
+import { spawn, type ChildProcess } from 'child_process'
 import { stat } from 'fs/promises'
 import type { Readable } from 'stream'
-import treeKill from 'tree-kill'
 import { generateTaskId } from '../Task.js'
+import {
+  getShellAbortMessage,
+  isQueryLevelAbort,
+  normalizeAbortReason,
+  type AbortReason,
+} from './abortReasons.js'
+import { errorMessage } from './errors.js'
+import { execFileNoThrow } from './execFileNoThrow.js'
 import { formatDuration } from './format.js'
 import {
   MAX_TASK_OUTPUT_BYTES,
@@ -27,12 +34,30 @@ export type ExecResult = {
   outputTaskId?: string
   /** Error message when the command failed before spawning (e.g., deleted cwd). */
   preSpawnError?: string
+  /** Exit signal reported by the child process or the internal kill path. */
+  signal?: NodeJS.Signals | null
+  /** Execution duration measured by the shell command wrapper. */
+  durationMs?: number
+  /** True when the command's AbortSignal was aborted before the result resolved. */
+  signalAborted?: boolean
+  /** True when the command was cancelled through the abort path, not by shell exit. */
+  isAbort?: boolean
+  /** Normalized abort or timeout reason, when known. */
+  abortReason?: AbortReason
+  /** Safe user-facing abort explanation. */
+  abortMessage?: string
+  stdoutLength?: number
+  stderrLength?: number
 }
 
 export type ShellCommand = {
   background: (backgroundTaskId: string) => boolean
   result: Promise<ExecResult>
-  kill: () => void
+  /**
+   * Attempt to stop the process tree. Exit-time callers await this promise
+   * until signaling finishes or the helper deadline expires. It never rejects.
+   */
+  kill: () => Promise<void>
   status: 'running' | 'backgrounded' | 'completed' | 'killed'
   /**
    * Cleans up stream resources (event listeners).
@@ -46,12 +71,168 @@ export type ShellCommand = {
   taskOutput: TaskOutput
 }
 
+type ShellCommandOptions = {
+  keepAliveOnInterrupt?: boolean
+}
+
 const SIGKILL = 137
 const SIGTERM = 143
 
 // Background tasks write stdout/stderr directly to a file fd (no JS involvement),
 // so a stuck append loop can fill the disk. Poll file size and kill when exceeded.
 const SIZE_WATCHDOG_INTERVAL_MS = 5_000
+// Bound both the Unix process snapshot and Windows taskkill during shutdown.
+const TREE_KILL_DEADLINE_MS = 2_000
+
+async function killWindowsProcessTree(pid: number): Promise<void> {
+  // Run taskkill directly so the timeout stops the stalled helper itself.
+  try {
+    await execFileNoThrow('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      timeout: TREE_KILL_DEADLINE_MS,
+      stdin: 'ignore',
+      useCwd: false,
+    })
+  } catch {
+    // Even a synchronous spawn failure must not reject an exit-time kill.
+  }
+}
+
+/**
+ * Kill the whole process tree of a shell spawn, robust to enumeration
+ * failures under system load (called from timeout/watchdog callbacks, so
+ * it must never throw).
+ *
+ * Ordering is the core invariant: descendants are discovered from ONE
+ * ps snapshot taken before anything is signaled. Level-by-level pgrep
+ * walks lose the tree mid-flight — a killed parent makes its children
+ * reparent to launchd, so later queries find nothing — and the snapshot
+ * is immune to that no matter how slowly it completes: the table records
+ * the pre-kill ancestry. Once parsed, every descendant is signaled
+ * (its own process group first — GNU `timeout` &c. move children into
+ * separate groups, and a group signal alone misses those; the plain pid
+ * otherwise), and the wrapper's group last: detached shell spawns are
+ * session leaders (pgid === pid), so kill(-pid) covers the whole group
+ * in one synchronous syscall.
+ *
+ * Failure handling: a ps spawn failure ('error') falls back to the group
+ * signal immediately; a hung ps hits the TREE_KILL_DEADLINE_MS stall
+ * backstop, which also retires the helper so its open pipe cannot keep an
+ * idle CLI alive. Both land well before gracefulShutdown's forceExit, so
+ * exit-time task kills never orphan the wrapper group — the pre-fix
+ * treeKill-based code sent no signal at all in exactly these cases.
+ *
+ * The returned promise resolves only after the group signal has been sent
+ * (killGroup is the single convergence point of the snapshot close, spawn
+ * error, and deadline paths), and it never rejects. Exit paths await it so
+ * shutdown cannot complete before the signal lands; everything else can
+ * ignore it and let the deadline backstop guarantee delivery.
+ */
+export function killProcessTree(
+  pid: number,
+  spawnSnapshot: () => ChildProcess = spawnProcessTable,
+): Promise<void> {
+  let groupKilled = false
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  let resolveKill: () => void = () => {}
+  const completion = new Promise<void>(resolve => {
+    resolveKill = resolve
+  })
+  const killGroup = (): void => {
+    if (deadline) {
+      clearTimeout(deadline)
+      deadline = undefined
+    }
+    if (groupKilled) {
+      return
+    }
+    groupKilled = true
+    try {
+      process.kill(-pid, 'SIGKILL')
+    } catch {
+      // Not a group leader (non-detached spawn) or the group is already
+      // gone — signal the wrapper itself.
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // ESRCH: raced with natural exit.
+      }
+    }
+    resolveKill()
+  }
+  let child: ChildProcess
+  try {
+    child = spawnSnapshot()
+  } catch {
+    // A synchronous spawn failure (bad ps binary, EMFILE, …) must not
+    // escape: this helper runs from timeout/watchdog callbacks where it
+    // must never throw, and killTask's await would otherwise settle with
+    // no signal ever sent. Fall through to the group signal immediately.
+    killGroup()
+    return completion
+  }
+  deadline = setTimeout(() => {
+    // Retire the stalled snapshot helper: its open pipe would otherwise keep
+    // an otherwise-idle CLI alive after cancellation.
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // ESRCH: already gone.
+    }
+    killGroup()
+  }, TREE_KILL_DEADLINE_MS)
+  deadline.unref?.()
+
+  let table = ''
+  child.stdout?.on('data', (data: string | Buffer) => {
+    table += data.toString()
+  })
+  child.on('error', killGroup)
+  child.on('close', () => {
+    // Rows of "<pid> <ppid>".
+    const childrenOf = new Map<number, number[]>()
+    for (const row of table.match(/\d+\s+\d+/g) ?? []) {
+      const [childPid, parentPid] = row.trim().split(/\s+/).map(Number)
+      if (!Number.isFinite(childPid) || !Number.isFinite(parentPid) || childPid === pid) {
+        continue
+      }
+      const siblings = childrenOf.get(parentPid)
+      if (siblings) {
+        siblings.push(childPid)
+      } else {
+        childrenOf.set(parentPid, [childPid])
+      }
+    }
+    // BFS from the wrapper over the snapshot.
+    const descendants: number[] = []
+    const queue = [pid]
+    while (queue.length > 0) {
+      const parent = queue.shift()!
+      for (const childPid of childrenOf.get(parent) ?? []) {
+        descendants.push(childPid)
+        queue.push(childPid)
+      }
+    }
+    for (const childPid of descendants) {
+      try {
+        process.kill(-childPid, 'SIGKILL')
+      } catch {
+        try {
+          process.kill(childPid, 'SIGKILL')
+        } catch {
+          // ESRCH: raced with natural exit.
+        }
+      }
+    }
+    killGroup()
+  })
+  return completion
+}
+
+function spawnProcessTable(): ChildProcess {
+  return spawn('ps', ['-axo', 'pid=,ppid='], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+}
 
 function prependStderr(prefix: string, stderr: string): string {
   return stderr ? `${prefix} ${stderr}` : prefix
@@ -127,15 +308,22 @@ class ShellCommandImpl implements ShellCommand {
     | undefined
   #timeout: number
   #shouldAutoBackground: boolean
+  #keepAliveOnInterrupt: boolean
   #resultResolver: ((result: ExecResult) => void) | null = null
   #exitCodeResolver: ((code: number) => void) | null = null
   #boundAbortHandler: (() => void) | null = null
+  #startedAt = Date.now()
+  #exitSignal: NodeJS.Signals | null = null
+  #killedByAbort = false
+  #timedOut = false
+  #spawnError: Error | null = null
   readonly taskOutput: TaskOutput
 
   static #handleTimeout(self: ShellCommandImpl): void {
     if (self.#shouldAutoBackground && self.#onTimeoutCallback) {
       self.#onTimeoutCallback(self.background.bind(self))
     } else {
+      self.#timedOut = true
       self.#doKill(SIGTERM)
     }
   }
@@ -152,12 +340,14 @@ class ShellCommandImpl implements ShellCommand {
     taskOutput: TaskOutput,
     shouldAutoBackground = false,
     maxOutputBytes = MAX_TASK_OUTPUT_BYTES,
+    options?: ShellCommandOptions,
   ) {
     this.#childProcess = childProcess
     this.#abortSignal = abortSignal
     this.#timeout = timeout
     this.#shouldAutoBackground = shouldAutoBackground
     this.#maxOutputBytes = maxOutputBytes
+    this.#keepAliveOnInterrupt = options?.keepAliveOnInterrupt === true
     this.taskOutput = taskOutput
 
     // In file mode (bash commands), both stdout and stderr go to the
@@ -184,15 +374,21 @@ class ShellCommandImpl implements ShellCommand {
   }
 
   #abortHandler(): void {
-    // On 'interrupt' (user submitted a new message), don't kill — let the
-    // caller background the process so the model can see partial output.
-    if (this.#abortSignal.reason === 'interrupt') {
+    // On 'interrupt' (user submitted a new message), keep explicit survivors
+    // alive: already-backgrounded commands and asyncRewake hook processes
+    // that must finish in-memory to emit or enqueue their response.
+    if (
+      this.#abortSignal.reason === 'interrupt' &&
+      (this.#status === 'backgrounded' || this.#keepAliveOnInterrupt)
+    ) {
       return
     }
-    this.kill()
+    this.#killedByAbort = true
+    void this.kill()
   }
 
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
+    this.#exitSignal = signal
     const exitCode =
       code !== null && code !== undefined
         ? code
@@ -202,7 +398,18 @@ class ShellCommandImpl implements ShellCommand {
     this.#resolveExitCode(exitCode)
   }
 
-  #errorHandler(): void {
+  #errorHandler(error: Error): void {
+    // Capture the spawn failure (EMFILE/ENOENT/...). Previously discarded, so
+    // a failed spawn surfaced as a bare "Exit code 1" with no output and no
+    // way to diagnose why every bash call in a degraded session dies.
+    // pid is never assigned when spawn fails — and real Node sets exitCode to
+    // the negative uv error code (e.g. -2 for ENOENT) BEFORE 'error' fires,
+    // so exitCode cannot distinguish here. A pid at error time means the
+    // process ran (stdio/transport failure, often after 'exit') — not a
+    // spawn failure.
+    if (this.#childProcess.pid === undefined) {
+      this.#spawnError = error
+    }
     this.#resolveExitCode(1)
   }
 
@@ -265,6 +472,9 @@ class ShellCommandImpl implements ShellCommand {
     this.#abortSignal.addEventListener('abort', this.#boundAbortHandler, {
       once: true,
     })
+    if (this.#abortSignal.aborted) {
+      this.#boundAbortHandler()
+    }
 
     // Use 'exit' not 'close': 'close' waits for stdio to close, which includes
     // grandchild processes that inherit file descriptors (e.g. `sleep 30 &`).
@@ -284,23 +494,44 @@ class ShellCommandImpl implements ShellCommand {
 
     return new Promise<ExecResult>(resolve => {
       this.#resultResolver = resolve
-      void exitPromise.then(this.#handleExit.bind(this))
+      // killTask calls cleanup() before this microtask runs.
+      const signal = this.#abortSignal
+      void exitPromise.then(code => this.#handleExit(code, signal))
     })
   }
 
-  async #handleExit(code: number): Promise<void> {
+  async #handleExit(code: number, signal: AbortSignal): Promise<void> {
     this.#cleanupListeners()
     if (this.#status === 'running' || this.#status === 'backgrounded') {
       this.#status = 'completed'
     }
 
     const stdout = await this.taskOutput.getStdout()
+    const signalAborted = signal.aborted
+    const normalizedAbortReason = this.#timedOut
+      ? 'tool-timeout'
+      : signalAborted || this.#killedByAbort
+        ? normalizeAbortReason(signal.reason)
+        : undefined
+    const isAbort =
+      normalizedAbortReason !== undefined &&
+      isQueryLevelAbort(normalizedAbortReason) &&
+      this.#killedByAbort
     const result: ExecResult = {
       code,
       stdout,
       stderr: this.taskOutput.getStderr(),
-      interrupted: code === SIGKILL,
+      interrupted: code === SIGKILL || isAbort,
       backgroundTaskId: this.#backgroundTaskId,
+      signal: this.#exitSignal,
+      durationMs: Date.now() - this.#startedAt,
+      signalAborted,
+      isAbort,
+      abortReason: normalizedAbortReason,
+      abortMessage:
+        normalizedAbortReason && isAbort
+          ? getShellAbortMessage(normalizedAbortReason)
+          : undefined,
     }
 
     if (this.taskOutput.stdoutToFile && !this.#backgroundTaskId) {
@@ -315,7 +546,12 @@ class ShellCommandImpl implements ShellCommand {
       }
     }
 
-    if (this.#killedForSize) {
+    if (this.#spawnError) {
+      result.stderr = prependStderr(
+        `Command failed to start: ${errorMessage(this.#spawnError)}`,
+        result.stderr,
+      )
+    } else if (this.#killedForSize) {
       result.stderr = prependStderr(
         `Background command killed: output file exceeded ${MAX_TASK_OUTPUT_BYTES_DISPLAY}`,
         result.stderr,
@@ -327,6 +563,9 @@ class ShellCommandImpl implements ShellCommand {
       )
     }
 
+    result.stdoutLength = result.stdout.length
+    result.stderrLength = result.stderr.length
+
     const resultResolver = this.#resultResolver
     if (resultResolver) {
       this.#resultResolver = null
@@ -334,16 +573,24 @@ class ShellCommandImpl implements ShellCommand {
     }
   }
 
-  #doKill(code?: number): void {
+  #doKill(code?: number): Promise<void> {
     this.#status = 'killed'
-    if (this.#childProcess.pid) {
-      treeKill(this.#childProcess.pid, 'SIGKILL')
-    }
+    this.#exitSignal = code === SIGTERM ? 'SIGTERM' : 'SIGKILL'
+    const pid = this.#childProcess.pid
+    // Only signal a child that has not exited: a dead pid can be reused by
+    // an unrelated process, and kill(-pid) takes down its whole group.
+    const killPromise =
+      pid && this.#childProcess.exitCode === null && this.#childProcess.signalCode === null
+        ? process.platform === 'win32'
+          ? killWindowsProcessTree(pid)
+          : killProcessTree(pid)
+        : Promise.resolve()
     this.#resolveExitCode(code ?? SIGKILL)
+    return killPromise
   }
 
-  kill(): void {
-    this.#doKill()
+  kill(): Promise<void> {
+    return this.#doKill()
   }
 
   background(taskId: string): boolean {
@@ -391,6 +638,7 @@ export function wrapSpawn(
   taskOutput: TaskOutput,
   shouldAutoBackground = false,
   maxOutputBytes = MAX_TASK_OUTPUT_BYTES,
+  options?: ShellCommandOptions,
 ): ShellCommand {
   return new ShellCommandImpl(
     childProcess,
@@ -399,6 +647,7 @@ export function wrapSpawn(
     taskOutput,
     shouldAutoBackground,
     maxOutputBytes,
+    options,
   )
 }
 
@@ -414,14 +663,25 @@ class AbortedShellCommand implements ShellCommand {
     backgroundTaskId?: string
     stderr?: string
     code?: number
+    abortReason?: AbortReason
   }) {
+    const abortReason = opts?.abortReason ?? 'unknown-abort'
+    const stderr = opts?.stderr ?? getShellAbortMessage(abortReason)
     this.taskOutput = new TaskOutput(generateTaskId('local_bash'), null)
     this.result = Promise.resolve({
       code: opts?.code ?? 145,
       stdout: '',
-      stderr: opts?.stderr ?? 'Command aborted before execution',
+      stderr,
       interrupted: true,
       backgroundTaskId: opts?.backgroundTaskId,
+      signal: null,
+      durationMs: 0,
+      signalAborted: true,
+      isAbort: true,
+      abortReason,
+      abortMessage: getShellAbortMessage(abortReason),
+      stdoutLength: 0,
+      stderrLength: stderr.length,
     })
   }
 
@@ -429,14 +689,16 @@ class AbortedShellCommand implements ShellCommand {
     return false
   }
 
-  kill(): void {}
+  kill(): Promise<void> {
+    return Promise.resolve()
+  }
 
   cleanup(): void {}
 }
 
 export function createAbortedCommand(
   backgroundTaskId?: string,
-  opts?: { stderr?: string; code?: number },
+  opts?: { stderr?: string; code?: number; abortReason?: AbortReason },
 ): ShellCommand {
   return new AbortedShellCommand({
     backgroundTaskId,
@@ -444,22 +706,33 @@ export function createAbortedCommand(
   })
 }
 
-export function createFailedCommand(preSpawnError: string): ShellCommand {
+export function createFailedCommand(
+  preSpawnError: string,
+  opts?: { code?: number },
+): ShellCommand {
   const taskOutput = new TaskOutput(generateTaskId('local_bash'), null)
   return {
     status: 'completed' as const,
     result: Promise.resolve({
-      code: 1,
+      code: opts?.code ?? 1,
       stdout: '',
       stderr: preSpawnError,
       interrupted: false,
       preSpawnError,
+      signal: null,
+      durationMs: 0,
+      signalAborted: false,
+      isAbort: false,
+      stdoutLength: 0,
+      stderrLength: preSpawnError.length,
     }),
     taskOutput,
     background(): boolean {
       return false
     },
-    kill(): void {},
+    kill(): Promise<void> {
+      return Promise.resolve()
+    },
     cleanup(): void {},
   }
 }

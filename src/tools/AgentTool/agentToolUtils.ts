@@ -260,11 +260,30 @@ export const agentToolResultSchema = lazySchema(() =>
 export type AgentToolResult = z.input<ReturnType<typeof agentToolResultSchema>>
 
 export function countToolUses(messages: MessageType[]): number {
+  const blockedStepLimitToolUseIds = new Set<string>()
+  for (const m of messages) {
+    if (
+      m.type !== 'user' ||
+      !m.isAgentStepLimitToolResult ||
+      !Array.isArray(m.message.content)
+    ) {
+      continue
+    }
+    for (const block of m.message.content) {
+      if (block.type === 'tool_result') {
+        blockedStepLimitToolUseIds.add(String(block.tool_use_id))
+      }
+    }
+  }
+
   let count = 0
   for (const m of messages) {
     if (m.type === 'assistant') {
       for (const block of m.message.content) {
-        if (block.type === 'tool_use') {
+        if (
+          block.type === 'tool_use' &&
+          !blockedStepLimitToolUseIds.has(block.id)
+        ) {
           count++
         }
       }
@@ -596,11 +615,9 @@ export async function runAsyncAgentLifecycle({
 
     const agentResult = finalizeAgentTool(agentMessages, taskId, metadata)
 
-    // Mark task completed FIRST so TaskOutput(block=true) unblocks
-    // immediately. classifyHandoffIfNeeded (API call) and getWorktreeResult
-    // (git exec) are notification embellishments that can hang — they must
-    // not gate the status transition (gh-20236).
-    completeAsyncAgent(agentResult, rootSetAppState)
+    // Transcript writes are awaited by runAgent; completion joins the output link.
+    // Keep notification embellishments after the terminal state (gh-20236).
+    if (!await completeAsyncAgent(agentResult, rootSetAppState)) return
 
     let finalMessage = extractTextContent(agentResult.content, '\n')
 

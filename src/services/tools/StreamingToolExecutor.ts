@@ -9,6 +9,15 @@ import { findToolByName, type Tools, type ToolUseContext } from '../../Tool.js'
 import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
 import type { AssistantMessage, Message } from '../../types/message.js'
 import { createChildAbortController } from '../../utils/abortController.js'
+import { recordDoomLoopProgress } from '../../utils/doomLoop.js'
+import {
+  getMissingToolResultAbortMessage,
+  shouldCreateUserInterruptionMessage,
+} from '../../utils/abortReasons.js'
+import {
+  getInterruptionSignalAbortEventId,
+  requestAbort,
+} from '../../utils/interruptionTrace.js'
 import { runToolUse } from './toolExecution.js'
 
 type MessageUpdate = {
@@ -31,6 +40,10 @@ type TrackedTool = {
   contextModifiers?: Array<(context: ToolUseContext) => ToolUseContext>
 }
 
+type SyntheticErrorReason =
+  | { reason: 'sibling_error' | 'streaming_fallback' | 'user_interrupted' }
+  | { reason: 'parent_abort'; abortReason: unknown }
+
 /**
  * Executes tools as they stream in with concurrency control.
  * - Concurrent-safe tools can execute in parallel with other concurrent-safe tools
@@ -46,6 +59,7 @@ export class StreamingToolExecutor {
   // so sibling subprocesses die immediately instead of running to completion.
   // Aborting this does NOT abort the parent — query.ts won't end the turn.
   private siblingAbortController: AbortController
+  private toolResultAbortController: AbortController
   private discarded = false
   // Signal to wake up getRemainingResults when progress is available
   private progressAvailableResolve?: () => void
@@ -56,8 +70,16 @@ export class StreamingToolExecutor {
     toolUseContext: ToolUseContext,
   ) {
     this.toolUseContext = toolUseContext
+    // A sibling error can precede discard. Keep result ownership separate so
+    // background work can still observe discard after that first abort.
+    this.toolResultAbortController = createChildAbortController(toolUseContext.abortController)
     this.siblingAbortController = createChildAbortController(
       toolUseContext.abortController,
+      undefined,
+      {
+        subsystem: 'streaming_tool_executor',
+        controllerRole: 'sibling-tools',
+      },
     )
   }
 
@@ -67,7 +89,37 @@ export class StreamingToolExecutor {
    * Queued tools won't start, and in-progress tools will receive synthetic errors.
    */
   discard(): void {
+    if (this.discarded) return
     this.discarded = true
+    requestAbort(this.toolResultAbortController, 'streaming_fallback', {
+      source: 'streaming_fallback',
+      subsystem: 'streaming_tool_executor',
+      controllerRole: 'tool-results',
+    })
+    requestAbort(this.siblingAbortController, 'streaming_fallback', {
+      source: 'streaming_fallback',
+      subsystem: 'streaming_tool_executor',
+      controllerRole: 'sibling-tools',
+    })
+    const activeLifecycleToolUseIds = new Set(
+      this.toolUseContext.queryLifecycle
+        ?.snapshot()
+        .toolUses.map(toolUse => toolUse.toolUseId) ?? [],
+    )
+    for (const tool of this.tools) {
+      if (tool.status === 'yielded') continue
+      if (activeLifecycleToolUseIds.has(tool.id)) {
+        this.toolUseContext.queryLifecycle?.endToolUse(tool.id)
+      }
+      markToolUseAsComplete(this.toolUseContext, tool.id)
+      tool.pendingProgress.length = 0
+      tool.status = 'yielded'
+    }
+    this.updateInterruptibleState()
+    if (this.progressAvailableResolve) {
+      this.progressAvailableResolve()
+      this.progressAvailableResolve = undefined
+    }
   }
 
   /**
@@ -76,6 +128,7 @@ export class StreamingToolExecutor {
   addTool(block: ToolUseBlock, assistantMessage: AssistantMessage): void {
     const toolDefinition = findToolByName(this.toolDefinitions, block.name)
     if (!toolDefinition) {
+      recordDoomLoopProgress(this.toolUseContext.doomLoopKey ?? this.toolUseContext.agentId)
       this.tools.push({
         id: block.id,
         block,
@@ -152,9 +205,10 @@ export class StreamingToolExecutor {
 
   private createSyntheticErrorMessage(
     toolUseId: string,
-    reason: 'sibling_error' | 'user_interrupted' | 'streaming_fallback',
+    syntheticReason: SyntheticErrorReason,
     assistantMessage: AssistantMessage,
   ): Message {
+    const { reason } = syntheticReason
     // For user interruptions (ESC to reject), use REJECT_MESSAGE so the UI shows
     // "User rejected edit" instead of "Error editing file"
     if (reason === 'user_interrupted') {
@@ -168,6 +222,23 @@ export class StreamingToolExecutor {
           },
         ],
         toolUseResult: 'User rejected tool use',
+        sourceToolAssistantUUID: assistantMessage.uuid,
+      })
+    }
+    if (reason === 'parent_abort') {
+      const abortMessage = getMissingToolResultAbortMessage(
+        syntheticReason.abortReason,
+      )
+      return createUserMessage({
+        content: [
+          {
+            type: 'tool_result',
+            content: withMemoryCorrectionHint(abortMessage),
+            is_error: true,
+            tool_use_id: toolUseId,
+          },
+        ],
+        toolUseResult: abortMessage,
         sourceToolAssistantUUID: assistantMessage.uuid,
       })
     }
@@ -207,14 +278,12 @@ export class StreamingToolExecutor {
   /**
    * Determine why a tool should be cancelled.
    */
-  private getAbortReason(
-    tool: TrackedTool,
-  ): 'sibling_error' | 'user_interrupted' | 'streaming_fallback' | null {
+  private getAbortReason(tool: TrackedTool): SyntheticErrorReason | null {
     if (this.discarded) {
-      return 'streaming_fallback'
+      return { reason: 'streaming_fallback' }
     }
     if (this.hasErrored) {
-      return 'sibling_error'
+      return { reason: 'sibling_error' }
     }
     if (this.toolUseContext.abortController.signal.aborted) {
       // 'interrupt' means the user typed a new message while tools were
@@ -222,10 +291,20 @@ export class StreamingToolExecutor {
       // 'block' tools shouldn't reach here (abort isn't fired).
       if (this.toolUseContext.abortController.signal.reason === 'interrupt') {
         return this.getToolInterruptBehavior(tool) === 'cancel'
-          ? 'user_interrupted'
+          ? { reason: 'user_interrupted' }
           : null
       }
-      return 'user_interrupted'
+      if (
+        shouldCreateUserInterruptionMessage(
+          this.toolUseContext.abortController.signal.reason,
+        )
+      ) {
+        return { reason: 'user_interrupted' }
+      }
+      return {
+        reason: 'parent_abort',
+        abortReason: this.toolUseContext.abortController.signal.reason,
+      }
     }
     return null
   }
@@ -300,6 +379,11 @@ export class StreamingToolExecutor {
       // sends REJECT_MESSAGE to the model instead of aborting (#21056 regression).
       const toolAbortController = createChildAbortController(
         this.siblingAbortController,
+        undefined,
+        {
+          subsystem: 'streaming_tool_executor',
+          controllerRole: 'tool',
+        },
       )
       toolAbortController.signal.addEventListener(
         'abort',
@@ -309,8 +393,17 @@ export class StreamingToolExecutor {
             !this.toolUseContext.abortController.signal.aborted &&
             !this.discarded
           ) {
-            this.toolUseContext.abortController.abort(
+            requestAbort(
+              this.toolUseContext.abortController,
               toolAbortController.signal.reason,
+              {
+                source: 'tool_abort_propagation',
+                causalEventId: getInterruptionSignalAbortEventId(
+                  toolAbortController.signal,
+                ),
+                subsystem: 'streaming_tool_executor',
+                controllerRole: 'query-root',
+              },
             )
           }
         },
@@ -321,7 +414,11 @@ export class StreamingToolExecutor {
         tool.block,
         tool.assistantMessage,
         this.canUseTool,
-        { ...this.toolUseContext, abortController: toolAbortController },
+        {
+          ...this.toolUseContext,
+          abortController: toolAbortController,
+          toolResultAbortSignal: this.toolResultAbortController.signal,
+        },
       )
 
       // Track if this specific tool has produced an error result.
@@ -359,7 +456,11 @@ export class StreamingToolExecutor {
           if (tool.block.name === BASH_TOOL_NAME) {
             this.hasErrored = true
             this.erroredToolDescription = this.getToolDescription(tool)
-            this.siblingAbortController.abort('sibling_error')
+            requestAbort(this.siblingAbortController, 'sibling_error', {
+              source: 'sibling_error',
+              subsystem: 'streaming_tool_executor',
+              controllerRole: 'sibling-tools',
+            })
           }
         }
 

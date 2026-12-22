@@ -8,7 +8,7 @@ const teamMemPaths = feature('TEAMMEM')
   ? (require('./teamMemPaths.js') as typeof import('./teamMemPaths.js'))
   : null
 
-import { getKairosActive, getOriginalCwd } from '../bootstrap/state.js'
+import { getKairosActive, getProjectRoot } from '../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 /* eslint-enable @typescript-eslint/no-require-imports */
 import {
@@ -21,6 +21,7 @@ import { logForDebugging } from '../utils/debug.js'
 import { hasEmbeddedSearchTools } from '../utils/embeddedTools.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
 import { formatFileSize } from '../utils/format.js'
+import { isMemoryWriteApprovalRequired } from '../utils/governancePolicy.js'
 import { getProjectDir } from '../utils/sessionStorage.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
 import {
@@ -58,7 +59,10 @@ export function truncateEntrypointContent(raw: string): EntrypointTruncation {
   const trimmed = raw.trim()
   const contentLines = trimmed.split('\n')
   const lineCount = contentLines.length
-  const byteCount = trimmed.length
+  // Actual UTF-8 byte size — `.length` counts UTF-16 code units, which
+  // undercounts multibyte content (CJK/emoji are 3-4 bytes each) by up to ~4x
+  // and would let a large multibyte file slip past this byte budget entirely.
+  const byteCount = Buffer.byteLength(trimmed)
 
   const wasLineTruncated = lineCount > MAX_ENTRYPOINT_LINES
   // Check original byte count — long lines are the failure mode the byte cap
@@ -79,9 +83,21 @@ export function truncateEntrypointContent(raw: string): EntrypointTruncation {
     ? contentLines.slice(0, MAX_ENTRYPOINT_LINES).join('\n')
     : trimmed
 
-  if (truncated.length > MAX_ENTRYPOINT_BYTES) {
-    const cutAt = truncated.lastIndexOf('\n', MAX_ENTRYPOINT_BYTES)
-    truncated = truncated.slice(0, cutAt > 0 ? cutAt : MAX_ENTRYPOINT_BYTES)
+  if (Buffer.byteLength(truncated) > MAX_ENTRYPOINT_BYTES) {
+    // Cut in byte space so the cap actually bounds bytes. Prefer the last
+    // newline before the cap to avoid slicing mid-line; otherwise hard-cut at
+    // the cap.
+    const buf = Buffer.from(truncated, 'utf8')
+    const newlineByte = buf.lastIndexOf(0x0a, MAX_ENTRYPOINT_BYTES)
+    let cutAt = newlineByte > 0 ? newlineByte : MAX_ENTRYPOINT_BYTES
+    // Never slice through a multibyte UTF-8 character. If the hard-cut lands on
+    // a continuation byte (0b10xxxxxx), back up to the character's first byte so
+    // the decoded body stays within the cap instead of decoding to a U+FFFD
+    // replacement char (which would push the output back over the byte limit).
+    while (cutAt > 0 && (buf[cutAt]! & 0xc0) === 0x80) {
+      cutAt--
+    }
+    truncated = buf.subarray(0, cutAt).toString('utf8')
   }
 
   const reason =
@@ -100,6 +116,52 @@ export function truncateEntrypointContent(raw: string): EntrypointTruncation {
     wasLineTruncated,
     wasByteTruncated,
   }
+}
+
+// Fraction of either cap at which a write to the index starts getting a
+// "getting close" reminder, so the model can trim before entries are dropped.
+export const ENTRYPOINT_SIZE_REMINDER_RATIO = 0.8
+
+/**
+ * Feedback for the model right after it writes a MEMORY.md index, measured
+ * with the same counting as truncateEntrypointContent (trimmed content, UTF-8
+ * bytes). Load-time truncation keeps the head of the file, so once the index
+ * outgrows a cap the newest entries silently stop loading — this surfaces that
+ * at write time instead. Returns null while the index is comfortably under
+ * both caps.
+ */
+export function getEntrypointSizeFeedback(raw: string): string | null {
+  const { lineCount, byteCount, wasLineTruncated, wasByteTruncated } =
+    truncateEntrypointContent(raw)
+
+  if (wasLineTruncated || wasByteTruncated) {
+    const over = [
+      wasLineTruncated &&
+        `${lineCount} lines (cap: ${MAX_ENTRYPOINT_LINES}, over by ${lineCount - MAX_ENTRYPOINT_LINES})`,
+      wasByteTruncated &&
+        `${formatFileSize(byteCount)} (cap: ${formatFileSize(MAX_ENTRYPOINT_BYTES)}, over by ${formatFileSize(byteCount - MAX_ENTRYPOINT_BYTES)})`,
+    ]
+      .filter(Boolean)
+      .join(' and ')
+    return `WARNING: ${ENTRYPOINT_NAME} is now ${over}. Entries beyond the cap will NOT be loaded in future sessions. Shorten the index now: keep each entry to one short line and move detail into topic files.`
+  }
+
+  const nearLines =
+    lineCount >= MAX_ENTRYPOINT_LINES * ENTRYPOINT_SIZE_REMINDER_RATIO
+  const nearBytes =
+    byteCount >= MAX_ENTRYPOINT_BYTES * ENTRYPOINT_SIZE_REMINDER_RATIO
+  if (!nearLines && !nearBytes) {
+    return null
+  }
+
+  const near = [
+    nearLines && `${lineCount} lines (cap: ${MAX_ENTRYPOINT_LINES})`,
+    nearBytes &&
+      `${formatFileSize(byteCount)} (cap: ${formatFileSize(MAX_ENTRYPOINT_BYTES)})`,
+  ]
+    .filter(Boolean)
+    .join(' and ')
+  return `Reminder: ${ENTRYPOINT_NAME} is now ${near}, close to the cap beyond which entries are not loaded. Keep index entries to one short line each and move detail into topic files.`
 }
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -202,6 +264,10 @@ export function buildMemoryLines(
   extraGuidelines?: string[],
   skipIndex = false,
 ): string[] {
+  const requiresApproval = isMemoryWriteApprovalRequired()
+  const dirGuidance = requiresApproval
+    ? 'Do not create or update files there until the user explicitly approves the specific memory write.'
+    : DIR_EXISTS_GUIDANCE
   const howToSave = skipIndex
     ? [
         '## How to save memories',
@@ -226,7 +292,7 @@ export function buildMemoryLines(
         '',
         `**Step 2** — add a pointer to that file in \`${ENTRYPOINT_NAME}\`. \`${ENTRYPOINT_NAME}\` is an index, not a memory — each entry should be one line, under ~150 characters: \`- [Title](file.md) — one-line hook\`. It has no frontmatter. Never write memory content directly into \`${ENTRYPOINT_NAME}\`.`,
         '',
-        `- \`${ENTRYPOINT_NAME}\` is always loaded into your conversation context — lines after ${MAX_ENTRYPOINT_LINES} will be truncated, so keep the index concise`,
+        `- \`${ENTRYPOINT_NAME}\` is always loaded into your conversation context — it is truncated after ${MAX_ENTRYPOINT_LINES} lines or ${formatFileSize(MAX_ENTRYPOINT_BYTES)}, whichever comes first, so keep the index concise (one short line per entry; long or many entries lose the tail)`,
         '- Keep the name, description, and type fields in memory files up-to-date with the content',
         '- Organize memory semantically by topic, not chronologically',
         '- Update or remove memories that turn out to be wrong or outdated',
@@ -236,10 +302,16 @@ export function buildMemoryLines(
   const lines: string[] = [
     `# ${displayName}`,
     '',
-    `You have a persistent, file-based memory system at \`${memoryDir}\`. ${DIR_EXISTS_GUIDANCE}`,
+    `You have a persistent, file-based memory system at \`${memoryDir}\`. ${dirGuidance}`,
     '',
     "You should build up this memory system over time so that future conversations can have a complete picture of who the user is, how they'd like to collaborate with you, what behaviors to avoid or repeat, and the context behind the work the user gives you.",
     '',
+    ...(requiresApproval
+      ? [
+          'Before creating, updating, or deleting persistent memory files, explicitly ask the user for approval and wait for confirmation.',
+          '',
+        ]
+      : []),
     'If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry.',
     '',
     ...TYPES_SECTION_INDIVIDUAL,
@@ -376,7 +448,7 @@ export function buildSearchingPastContextSection(autoMemDir: string): string[] {
   if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_coral_fern', false)) {
     return []
   }
-  const projectDir = getProjectDir(getOriginalCwd())
+  const projectDir = getProjectDir(getProjectRoot())
   // Ant-native builds alias grep to embedded ugrep and remove the dedicated
   // Grep tool, so give the model a real shell invocation there.
   // In REPL mode, both Grep and Bash are hidden from direct use — the model
@@ -409,10 +481,12 @@ export function buildSearchingPastContextSection(autoMemDir: string): string[] {
 /**
  * Load the unified memory prompt for inclusion in the system prompt.
  * Dispatches based on which memory systems are enabled:
- *   - auto + team: combined prompt (both directories)
- *   - auto only: memory lines (single directory)
+ *   - auto + team with sync available: combined prompt (both directories)
+ *   - auto only, or team without sync: memory lines (single directory)
  * Team memory requires auto memory (enforced by isTeamMemoryEnabled), so
- * there is no team-only branch.
+ * there is no team-only branch. The combined prompt tells the model that
+ * team memories are shared and synced, so it is only used when the sync
+ * service can actually run in this session.
  *
  * Returns null when auto memory is disabled.
  */
@@ -439,14 +513,14 @@ export async function loadMemoryPrompt(): Promise<string | null> {
 
   // Cowork injects memory-policy text via env var; thread into all builders.
   const coworkExtraGuidelines =
-    process.env.CLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES
+    process.env.OPENCLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES
   const extraGuidelines =
     coworkExtraGuidelines && coworkExtraGuidelines.trim().length > 0
       ? [coworkExtraGuidelines]
       : undefined
 
   if (feature('TEAMMEM')) {
-    if (teamMemPaths!.isTeamMemoryEnabled()) {
+    if (await teamMemPaths!.isTeamMemorySyncEnabledForSession()) {
       const autoDir = getAutoMemPath()
       const teamDir = teamMemPaths!.getTeamMemPath()
       // Harness guarantees these directories exist so the model can write
@@ -456,7 +530,9 @@ export async function loadMemoryPrompt(): Promise<string | null> {
       // creates the auto dir as a side effect. If the team dir ever moves
       // out from under the auto dir, add a second ensureMemoryDirExists call
       // for autoDir here.
-      await ensureMemoryDirExists(teamDir)
+      if (!isMemoryWriteApprovalRequired()) {
+        await ensureMemoryDirExists(teamDir)
+      }
       logMemoryDirCounts(autoDir, {
         memory_type:
           'auto' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -476,7 +552,9 @@ export async function loadMemoryPrompt(): Promise<string | null> {
     const autoDir = getAutoMemPath()
     // Harness guarantees the directory exists so the model can write without
     // checking. The prompt text reflects this ("already exists").
-    await ensureMemoryDirExists(autoDir)
+    if (!isMemoryWriteApprovalRequired()) {
+      await ensureMemoryDirExists(autoDir)
+    }
     logMemoryDirCounts(autoDir, {
       memory_type:
         'auto' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -491,16 +569,16 @@ export async function loadMemoryPrompt(): Promise<string | null> {
 
   logEvent('tengu_memdir_disabled', {
     disabled_by_env_var: isEnvTruthy(
-      process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
+      process.env.OPENCLAUDE_DISABLE_AUTO_MEMORY,
     ),
     disabled_by_setting:
-      !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY) &&
+      !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_AUTO_MEMORY) &&
       getInitialSettings().autoMemoryEnabled === false,
   })
   // Gate on the GB flag directly, not isTeamMemoryEnabled() — that function
   // checks isAutoMemoryEnabled() first, which is definitionally false in this
   // branch. We want "was this user in the team-memory cohort at all."
-  if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_herring_clock', false)) {
+  if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_herring_clock', true)) {
     logEvent('tengu_team_memdir_disabled', {})
   }
   return null

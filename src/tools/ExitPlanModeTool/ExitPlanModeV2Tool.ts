@@ -76,7 +76,7 @@ export type AllowedPrompt = z.infer<ReturnType<typeof allowedPromptSchema>>
 
 const inputSchema = lazySchema(() =>
   z
-    .strictObject({
+    .looseObject({
       // Prompt-based permissions requested by the plan
       allowedPrompts: z
         .array(allowedPromptSchema())
@@ -84,8 +84,7 @@ const inputSchema = lazySchema(() =>
         .describe(
           'Prompt-based permissions needed to implement the plan. These describe categories of actions rather than specific commands.',
         ),
-    })
-    .passthrough(),
+    }),
 )
 type InputSchema = ReturnType<typeof inputSchema>
 
@@ -256,7 +255,12 @@ export const ExitPlanModeV2Tool: Tool<InputSchema, Output> = buildTool({
     // after: the only other persistFileSnapshotIfRemote call (api.ts) runs
     // in normalizeToolInput, pre-permission — it captured the old plan.
     if (inputPlan !== undefined && filePath) {
-      await writeFile(filePath, inputPlan, 'utf-8').catch(e => logError(e))
+      try {
+        await writeFile(filePath, inputPlan, 'utf-8')
+      } catch (e) {
+        logError(`Failed to write plan to ${filePath}: ${e}`)
+        throw e
+      }
       void persistFileSnapshotIfRemote()
     }
 

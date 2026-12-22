@@ -1,19 +1,75 @@
 /**
  * GitHub OAuth device flow for CLI login (https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow).
+ * Uses GitHub Copilot's official OAuth app for device authentication.
+ *
+ * Supports GitHub Enterprise Server (GHE) instances via GITHUB_ENTERPRISE_URL.
+ * When GITHUB_ENTERPRISE_URL is set, auth endpoints are routed through the
+ * GHE instance instead of github.com.
  */
 
 import { execFileNoThrow } from '../../utils/execFileNoThrow.js'
 
-export const DEFAULT_GITHUB_DEVICE_FLOW_CLIENT_ID = 'Ov23liXjWSSui6QIahPl'
+export const DEFAULT_GITHUB_DEVICE_FLOW_CLIENT_ID = 'Iv1.b507a08c87ecfe98'
 
 export const GITHUB_DEVICE_CODE_URL = 'https://github.com/login/device/code'
 export const GITHUB_DEVICE_ACCESS_TOKEN_URL =
   'https://github.com/login/oauth/access_token'
+export const COPILOT_TOKEN_URL = 'https://api.github.com/copilot_internal/v2/token'
 
-// OAuth app device flow does not accept the GitHub Models permission token
-// scope (models:read). Use an OAuth-safe default.
-const OAUTH_SAFE_GITHUB_DEVICE_SCOPE = 'read:user'
-export const DEFAULT_GITHUB_DEVICE_SCOPE = OAUTH_SAFE_GITHUB_DEVICE_SCOPE
+/** Only read:user scope — required for Copilot OAuth */
+export const DEFAULT_GITHUB_DEVICE_SCOPE = 'read:user'
+
+export const COPILOT_HEADERS: Record<string, string> = {
+  'User-Agent': 'GitHubCopilotChat/0.26.7',
+  'Editor-Version': 'vscode/1.99.3',
+  'Editor-Plugin-Version': 'copilot-chat/0.26.7',
+  'Copilot-Integration-Id': 'vscode-chat',
+}
+
+/**
+ * Build auth endpoint URLs for GitHub Enterprise Server.
+ * GHE instances host OAuth endpoints at {ghe_url}/login/...
+ */
+export function normalizeGithubEnterpriseAuthBaseUrl(
+  gheUrl: string,
+): string {
+  const trimmed = gheUrl.trim()
+  try {
+    return new URL(trimmed).origin
+  } catch {
+    return trimmed.replace(/\/+$/, '')
+  }
+}
+
+export function getGithubEnterpriseDeviceCodeUrl(gheUrl: string): string {
+  return `${normalizeGithubEnterpriseAuthBaseUrl(gheUrl)}/login/device/code`
+}
+
+export function getGithubEnterpriseAccessTokenUrl(gheUrl: string): string {
+  return `${normalizeGithubEnterpriseAuthBaseUrl(gheUrl)}/login/oauth/access_token`
+}
+
+export function getGithubEnterpriseCopilotTokenUrl(gheUrl: string): string {
+  return `${normalizeGithubEnterpriseAuthBaseUrl(gheUrl)}/api/copilot_internal/v2/token`
+}
+
+/**
+ * Get the effective GitHub base URL for auth operations.
+ * Returns the GHE URL if GITHUB_ENTERPRISE_URL is set, otherwise undefined.
+ */
+export function getEffectiveGithubAuthBaseUrl(): string | undefined {
+  const gheUrl = process.env.GITHUB_ENTERPRISE_URL?.trim()
+  return gheUrl ? normalizeGithubEnterpriseAuthBaseUrl(gheUrl) : undefined
+}
+
+export type CopilotTokenResponse = {
+  token: string
+  expires_at: number
+  refresh_in: number
+  endpoints: {
+    api: string
+  }
+}
 
 export class GitHubDeviceFlowError extends Error {
   constructor(message: string) {
@@ -30,6 +86,8 @@ export type DeviceCodeResult = {
   interval: number
 }
 
+type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+
 export function getGithubDeviceFlowClientId(): string {
   return (
     process.env.GITHUB_DEVICE_FLOW_CLIENT_ID?.trim() ||
@@ -44,26 +102,32 @@ function sleep(ms: number): Promise<void> {
 export async function requestDeviceCode(options?: {
   clientId?: string
   scope?: string
-  fetchImpl?: typeof fetch
+  fetchImpl?: FetchLike
+  gheUrl?: string
 }): Promise<DeviceCodeResult> {
   const clientId = options?.clientId ?? getGithubDeviceFlowClientId()
   if (!clientId) {
     throw new GitHubDeviceFlowError(
-      'No OAuth client ID: set GITHUB_DEVICE_FLOW_CLIENT_ID or paste a PAT instead.',
+      'No OAuth client ID: set GITHUB_DEVICE_FLOW_CLIENT_ID.',
     )
   }
   const fetchFn = options?.fetchImpl ?? fetch
   const requestedScope =
     options?.scope?.trim() || DEFAULT_GITHUB_DEVICE_SCOPE
   const scopesToTry =
-    requestedScope === OAUTH_SAFE_GITHUB_DEVICE_SCOPE
+    requestedScope === DEFAULT_GITHUB_DEVICE_SCOPE
       ? [requestedScope]
-      : [requestedScope, OAUTH_SAFE_GITHUB_DEVICE_SCOPE]
+      : [requestedScope, DEFAULT_GITHUB_DEVICE_SCOPE]
+
+  // Use GHE endpoint if GHE URL is provided
+  const deviceCodeUrl = options?.gheUrl
+    ? getGithubEnterpriseDeviceCodeUrl(options.gheUrl)
+    : GITHUB_DEVICE_CODE_URL
 
   let lastError = 'Device code request failed.'
 
   for (const scope of scopesToTry) {
-    const res = await fetchFn(GITHUB_DEVICE_CODE_URL, {
+    const res = await fetchFn(deviceCodeUrl, {
       method: 'POST',
       headers: { Accept: 'application/json' },
       body: new URLSearchParams({
@@ -77,7 +141,7 @@ export async function requestDeviceCode(options?: {
       lastError = `Device code request failed: ${res.status} ${text}`
       const isInvalidScope = /invalid_scope/i.test(text)
       const canRetryWithFallback =
-        scope !== OAUTH_SAFE_GITHUB_DEVICE_SCOPE && isInvalidScope
+        scope !== DEFAULT_GITHUB_DEVICE_SCOPE && isInvalidScope
       if (canRetryWithFallback) {
         continue
       }
@@ -114,7 +178,8 @@ export type PollOptions = {
   clientId?: string
   initialInterval?: number
   timeoutSeconds?: number
-  fetchImpl?: typeof fetch
+  fetchImpl?: FetchLike
+  gheUrl?: string
 }
 
 export async function pollAccessToken(
@@ -130,8 +195,13 @@ export async function pollAccessToken(
   const fetchFn = options?.fetchImpl ?? fetch
   const start = Date.now()
 
+  // Use GHE endpoint if GHE URL is provided
+  const accessTokenUrl = options?.gheUrl
+    ? getGithubEnterpriseAccessTokenUrl(options.gheUrl)
+    : GITHUB_DEVICE_ACCESS_TOKEN_URL
+
   while ((Date.now() - start) / 1000 < timeoutSeconds) {
-    const res = await fetchFn(GITHUB_DEVICE_ACCESS_TOKEN_URL, {
+    const res = await fetchFn(accessTokenUrl, {
       method: 'POST',
       headers: { Accept: 'application/json' },
       body: new URLSearchParams({
@@ -195,5 +265,60 @@ export async function openVerificationUri(uri: string): Promise<void> {
     }
   } catch {
     // User can open the URL manually
+  }
+}
+
+/**
+ * Exchange an OAuth access token for a Copilot API token.
+ * The OAuth token alone cannot be used with the Copilot API endpoint.
+ *
+ * For GHE instances, the token exchange endpoint is at {ghe_url}/api/copilot_internal/v2/token
+ */
+export async function exchangeForCopilotToken(
+  oauthToken: string,
+  fetchImpl?: FetchLike,
+  gheUrl?: string,
+): Promise<CopilotTokenResponse> {
+  const fetchFn = fetchImpl ?? fetch
+
+  // Use GHE endpoint if provided
+  const copilotTokenUrl = gheUrl
+    ? getGithubEnterpriseCopilotTokenUrl(gheUrl)
+    : COPILOT_TOKEN_URL
+
+  const res = await fetchFn(copilotTokenUrl, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${oauthToken}`,
+      ...COPILOT_HEADERS,
+    },
+  })
+  if (!res.ok) {
+    const text = await res.text().catch(() => '')
+    throw new GitHubDeviceFlowError(
+      `Copilot token exchange failed: ${res.status} ${text}`,
+    )
+  }
+  const data = (await res.json()) as Record<string, unknown>
+  const token = data.token
+  const expires_at = data.expires_at
+  const refresh_in = data.refresh_in
+  const endpoints = data.endpoints
+  if (
+    typeof token !== 'string' ||
+    typeof expires_at !== 'number' ||
+    typeof refresh_in !== 'number' ||
+    !endpoints ||
+    typeof endpoints !== 'object' ||
+    typeof (endpoints as Record<string, unknown>).api !== 'string'
+  ) {
+    throw new GitHubDeviceFlowError('Malformed Copilot token response')
+  }
+  return {
+    token,
+    expires_at,
+    refresh_in,
+    endpoints: endpoints as { api: string },
   }
 }

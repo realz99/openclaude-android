@@ -3,6 +3,7 @@ import { updateLastInteractionTime } from '../../bootstrap/state.js';
 import { stopCapturingEarlyInput } from '../../utils/earlyInput.js';
 import { isEnvTruthy } from '../../utils/envUtils.js';
 import { isMouseClicksDisabled } from '../../utils/fullscreen.js';
+import { logForDebugging } from '../../utils/debug.js';
 import { logError } from '../../utils/log.js';
 import { EventEmitter } from '../events/emitter.js';
 import { InputEvent } from '../events/input-event.js';
@@ -10,9 +11,12 @@ import { TerminalFocusEvent } from '../events/terminal-focus-event.js';
 import { INITIAL_STATE, type ParsedInput, type ParsedKey, type ParsedMouse, parseMultipleKeypresses } from '../parse-keypress.js';
 import reconciler from '../reconciler.js';
 import { finishSelection, hasSelection, type SelectionState, startSelection } from '../selection.js';
-import { isXtermJs, setXtversionName, supportsExtendedKeys } from '../terminal.js';
+import { isXtermJs, setTerminalGraphics, setXtversionName, shouldProbeKittyGraphics, supportsExtendedKeys } from '../terminal.js';
 import { getTerminalFocused, setTerminalFocused } from '../terminal-focus-state.js';
-import { TerminalQuerier, xtversion } from '../terminal-querier.js';
+import { cellPixelSize, kittyGraphics, TerminalQuerier, xtversion } from '../terminal-querier.js';
+
+// Image id used only for the startup kitty graphics query (never displayed).
+const KITTY_GRAPHICS_PROBE_ID = 7_171_701;
 import { DISABLE_KITTY_KEYBOARD, DISABLE_MODIFY_OTHER_KEYS, ENABLE_KITTY_KEYBOARD, ENABLE_MODIFY_OTHER_KEYS, FOCUS_IN, FOCUS_OUT } from '../termio/csi.js';
 import { DBP, DFE, DISABLE_MOUSE_TRACKING, EBP, EFE, HIDE_CURSOR, SHOW_CURSOR } from '../termio/dec.js';
 import AppContext from './AppContext.js';
@@ -115,10 +119,18 @@ export default class App extends PureComponent<Props, State> {
   keyParseState = INITIAL_STATE;
   // Timer for flushing incomplete escape sequences
   incompleteEscapeTimer: NodeJS.Timeout | null = null;
-  stdinMode: 'readable' | 'data' = process.env.OPENCLAUDE_USE_READABLE_STDIN === '1' ? 'readable' : 'data';
+  // Default to readable-mode stdin (legacy Ink behavior). The data-mode path
+  // is kept as an explicit opt-in because some terminals can enter a state
+  // where startup input appears frozen when data mode is the default.
+  stdinMode: 'readable' | 'data' = process.env.OPENCLAUDE_USE_DATA_STDIN === '1' || process.env.OPENCLAUDE_USE_READABLE_STDIN === '0' ? 'data' : 'readable';
   // Timeout durations for incomplete sequences (ms)
-  readonly NORMAL_TIMEOUT = 50; // Short timeout for regular esc sequences
-  readonly PASTE_TIMEOUT = 500; // Longer timeout for paste operations
+  // NORMAL_TIMEOUT must exceed IME composition gaps: Vietnamese Telex/VNI
+  // and CJK IMEs emit multi-byte UTF-8 / CSI-u sequences whose halves can
+  // arrive with inter-chunk pauses. Flushing at 50ms split those sequences
+  // into garbage keys (#2018); 300ms gives composition room while keeping
+  // lone-escape detection acceptable.
+  readonly NORMAL_TIMEOUT = 300;
+  readonly PASTE_TIMEOUT = 1000; // Longer timeout for paste operations
 
   // Terminal query/response dispatch. Responses arrive on stdin (parsed
   // out by parse-keypress) and are routed to pending promise resolvers.
@@ -180,7 +192,7 @@ export default class App extends PureComponent<Props, State> {
   }
   override componentDidMount() {
     // In accessibility mode, keep the native cursor visible for screen magnifiers and other tools
-    if (this.props.stdout.isTTY && !isEnvTruthy(process.env.CLAUDE_CODE_ACCESSIBILITY)) {
+    if (this.props.stdout.isTTY && !isEnvTruthy(process.env.OPENCLAUDE_ACCESSIBILITY)) {
       this.props.stdout.write(HIDE_CURSOR);
     }
   }
@@ -220,6 +232,13 @@ export default class App extends PureComponent<Props, State> {
     }
     stdin.setEncoding('utf8');
     if (isEnabled) {
+      // Guard against negative count from async races or effect cleanup bugs.
+      // If count is negative, reset to 0 so setup runs on this enable.
+      if (this.rawModeEnabledCount < 0) {
+        logForDebugging(`handleSetRawMode: recovering rawModeEnabledCount from ${this.rawModeEnabledCount} to 0`);
+        this.rawModeEnabledCount = 0;
+      }
+
       // Ensure raw mode is enabled only once
       if (this.rawModeEnabledCount === 0) {
         // Stop early input capture right before we add our own readable handler.
@@ -231,10 +250,10 @@ export default class App extends PureComponent<Props, State> {
         stdin.setRawMode(true);
         if (this.stdinMode === 'data') {
           stdin.addListener('data', this.handleDataChunk);
+          stdin.resume();
         } else {
           stdin.addListener('readable', this.handleReadable);
         }
-        stdin.resume();
         // Enable bracketed paste mode
         this.props.stdout.write(EBP);
         // Enable terminal focus reporting (DECSET 1004)
@@ -265,9 +284,31 @@ export default class App extends PureComponent<Props, State> {
               logForDebugging('XTVERSION: no reply (terminal ignored query)');
             }
           });
+          // Image support for the companion sprite: a kitty graphics query
+          // plus the cell size in pixels. Same DA1-sentinel pattern, so a
+          // terminal that ignores either query just leaves it undefined.
+          if (shouldProbeKittyGraphics()) {
+            void Promise.all([this.querier.send(kittyGraphics(KITTY_GRAPHICS_PROBE_ID)), this.querier.send(cellPixelSize()), this.querier.flush()]).then(([graphics, cell]) => {
+              setTerminalGraphics({
+                kitty: graphics?.message === 'OK',
+                cell: cell && cell.width > 0 && cell.height > 0 ? {
+                  width: cell.width,
+                  height: cell.height
+                } : undefined
+              });
+              logForDebugging(`Kitty graphics: ${graphics ? graphics.message : 'no reply'}; cell ${cell ? `${cell.width}x${cell.height}px` : 'unknown'}`);
+            });
+          }
         });
       }
       this.rawModeEnabledCount++;
+      return;
+    }
+
+    // Guard against unbalanced disable calls (e.g. from rapid mount/unmount
+    // during MCP-driven re-renders). Prevent count from going negative.
+    if (this.rawModeEnabledCount <= 0) {
+      logForDebugging(`handleSetRawMode: ignoring disable call with count=${this.rawModeEnabledCount}`);
       return;
     }
 
@@ -452,7 +493,7 @@ export default class App extends PureComponent<Props, State> {
 
       // Hide cursor (unless in accessibility mode) and re-enable focus reporting after resuming
       if (this.props.stdout.isTTY) {
-        if (!isEnvTruthy(process.env.CLAUDE_CODE_ACCESSIBILITY)) {
+        if (!isEnvTruthy(process.env.OPENCLAUDE_ACCESSIBILITY)) {
           this.props.stdout.write(HIDE_CURSOR);
         }
         // Re-enable focus reporting to restore terminal state

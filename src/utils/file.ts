@@ -81,18 +81,30 @@ export async function getFileModificationTimeAsync(
   return Math.floor(s.mtimeMs)
 }
 
+/**
+ * The text writeTextContent persists for `content` with the given line
+ * endings. Exported so callers that measure a write (e.g. memory index size
+ * feedback) see exactly what lands on disk.
+ */
+export function applyLineEndings(
+  content: string,
+  endings: LineEndingType,
+): string {
+  if (endings === 'CRLF') {
+    // Normalize any existing CRLF to LF first so a new_string that already
+    // contains \r\n (raw model output) doesn't become \r\r\n after the join.
+    return content.replaceAll('\r\n', '\n').split('\n').join('\r\n')
+  }
+  return content
+}
+
 export function writeTextContent(
   filePath: string,
   content: string,
   encoding: BufferEncoding,
   endings: LineEndingType,
 ): void {
-  let toWrite = content
-  if (endings === 'CRLF') {
-    // Normalize any existing CRLF to LF first so a new_string that already
-    // contains \r\n (raw model output) doesn't become \r\r\n after the join.
-    toWrite = content.replaceAll('\r\n', '\n').split('\n').join('\r\n')
-  }
+  const toWrite = applyLineEndings(content, endings)
 
   writeFileSyncAndFlush_DEPRECATED(filePath, toWrite, { encoding })
 }
@@ -267,7 +279,7 @@ export async function suggestPathUnderCwd(
 }
 
 /**
- * Whether to use the compact line-number prefix format (`N\t` instead of
+ * Whether to use the compact line-number prefix format (`N→` instead of
  * `     N→`). The padded-arrow format costs 9 bytes/line overhead; at
  * 1.35B Read calls × 132 lines avg this is 2.18% of fleet uncached input
  * (bq-queries/read_line_prefix_overhead_verify.sql).
@@ -303,7 +315,7 @@ export function addLineNumbers({
 
   if (isCompactLinePrefixEnabled()) {
     return lines
-      .map((line, index) => `${index + startLine}\t${line}`)
+      .map((line, index) => `${index + startLine}→${line}`)
       .join('\n')
   }
 
@@ -361,7 +373,7 @@ export function readFileSyncCached(filePath: string): string {
  */
 export function writeFileSyncAndFlush_DEPRECATED(
   filePath: string,
-  content: string,
+  content: string | Buffer,
   options: { encoding: BufferEncoding; mode?: number } = { encoding: 'utf-8' },
 ): void {
   const fs = getFsImplementation()

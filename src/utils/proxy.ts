@@ -7,6 +7,7 @@ import type { LookupOptions } from 'dns'
 import type { Agent } from 'http'
 import { HttpsProxyAgent, type HttpsProxyAgentOptions } from 'https-proxy-agent'
 import memoize from 'lodash-es/memoize.js'
+import type { ConnectionOptions } from 'tls'
 import type * as undici from 'undici'
 import { getCACertificates } from './caCerts.js'
 import { logForDebugging } from './debug.js'
@@ -17,6 +18,22 @@ import {
   getTLSFetchOptions,
   type TLSConfig,
 } from './mtls.js'
+import { importOptionalRuntimeModule } from './optionalRuntimeModule.js'
+
+// Environment settings captured by cached TLS/proxy agents. Check NO_PROXY
+// separately via getNoProxy() so shadowed bypass values do not rebuild agents.
+export const AGENT_CONFIG_ENV_VARS: ReadonlySet<string> = new Set([
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_OPTIONS',
+  'OPENCLAUDE_CLIENT_CERT',
+  'OPENCLAUDE_CLIENT_KEY',
+  'OPENCLAUDE_CLIENT_KEY_PASSPHRASE',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'OPENCLAUDE_PROXY_RESOLVES_HOSTS',
+])
 
 // Disable fetch keep-alive after a stale-pool ECONNRESET so retries open a
 // fresh TCP connection instead of reusing the dead pooled socket. Sticky for
@@ -24,14 +41,14 @@ import {
 // Works under Bun (native fetch respects keepalive:false for pooling).
 // Under Node/undici, keepalive is a no-op for pooling, but undici
 // naturally evicts dead sockets from the pool on ECONNRESET.
-let keepAliveDisabled = false
+let keepAliveDisabled = isEnvTruthy(process.env.OPENCLAUDE_DISABLE_KEEPALIVE)
 
 export function disableKeepAlive(): void {
   keepAliveDisabled = true
 }
 
 export function _resetKeepAliveForTesting(): void {
-  keepAliveDisabled = false
+  keepAliveDisabled = isEnvTruthy(process.env.OPENCLAUDE_DISABLE_KEEPALIVE)
 }
 
 /**
@@ -71,13 +88,15 @@ export function getProxyUrl(env: EnvLike = process.env): string | undefined {
  * @param env Environment variables to check (defaults to process.env for production use)
  */
 export function getNoProxy(env: EnvLike = process.env): string | undefined {
-  return env.no_proxy || env.NO_PROXY
+  return env.no_proxy ?? env.NO_PROXY
 }
 
 /**
  * Check if a URL should bypass the proxy based on NO_PROXY environment variable
  * Supports:
  * - Exact hostname matches (e.g., "localhost")
+ * - Bare domain matches, covering the domain and its subdomains
+ *   (e.g., "example.com" matches "example.com" and "api.example.com")
  * - Domain suffix matches with leading dot (e.g., ".example.com")
  * - Wildcard "*" to bypass all
  * - Port-specific matches (e.g., "example.com:8080")
@@ -100,33 +119,79 @@ export function shouldBypassProxy(
     const port = url.port || (
       url.protocol === 'https:' || url.protocol === 'wss:' ? '443' : '80'
     )
-    const hostWithPort = `${hostname}:${port}`
 
     // Split by comma or space and trim each entry
     const noProxyList = noProxy.split(/[,\s]+/).filter(Boolean)
 
-    return noProxyList.some(pattern => {
-      pattern = pattern.toLowerCase().trim()
+    return noProxyList.some(rawPattern => {
+      let pattern = rawPattern.toLowerCase().trim()
 
-      // Check for port-specific match
-      if (pattern.includes(':')) {
-        return hostWithPort === pattern
+      // Port-qualified entry (e.g. `example.com:8080`). Split the port off and
+      // require it to match FIRST, then fall through to the same host predicate
+      // below — undici parses the port separately (`/^(.+):(\d+)$/`) and applies
+      // the exact-or-subdomain host check once the port matches, so a bare
+      // `hostWithPort === pattern` string compare would miss `api.example.com:8080`.
+      const portMatch = pattern.match(/^(.+):(\d+)$/)
+      if (portMatch) {
+        if (portMatch[2] !== port) {
+          return false
+        }
+        pattern = portMatch[1]!
       }
 
-      // Check for domain suffix match (with or without leading dot)
+      // Normalize a leading `*.` wildcard to the leading-dot suffix form.
+      // undici strips `*.` when parsing NO_PROXY, and upstream proxy lists use
+      // that form for hosts such as `*.githubusercontent.com`; without this,
+      // those entries bypass on the undici/fetch path but not here.
+      if (pattern.startsWith('*.')) {
+        pattern = pattern.slice(1) // `*.example.com` -> `.example.com`
+      }
+
+      // Leading-dot suffix (e.g. `.example.com`): match the apex and any
+      // subdomain, but NOT `notexample.com`.
       if (pattern.startsWith('.')) {
-        // Pattern ".example.com" should match "sub.example.com" and "example.com"
-        // but NOT "notexample.com"
-        const suffix = pattern
-        return hostname === pattern.substring(1) || hostname.endsWith(suffix)
+        return hostname === pattern.slice(1) || hostname.endsWith(pattern)
       }
 
-      // Check for exact hostname match or IP address
-      return hostname === pattern
+      // Bare domain / exact host / IP: match the host exactly OR any subdomain
+      // of it. This mirrors the undici EnvHttpProxyAgent path this module also
+      // drives via getProxyAgent (which bypasses subdomains for a bare NO_PROXY
+      // entry), and the curl/Go/deno NO_PROXY convention. Without the subdomain
+      // arm, `NO_PROXY=example.com` bypasses `api.example.com` on the
+      // fetch/undici path but routes it THROUGH the proxy on the axios/WebSocket
+      // path — the same env var, two decisions. `notexample.com` still does not
+      // match (the leading `.` is required); IP-address patterns never gain a
+      // spurious subdomain match.
+      return hostname === pattern || hostname.endsWith(`.${pattern}`)
     })
   } catch {
     // If URL parsing fails, don't bypass proxy
     return false
+  }
+}
+
+/**
+ * Keep target TLS defaults separate from the proxy connection options.
+ * HttpsProxyAgent's constructor options configure only the socket to the proxy;
+ * the target TLS upgrade takes its options from connect().
+ */
+class TargetTLSHttpsProxyAgent extends HttpsProxyAgent<string> {
+  private readonly targetTLSOptions: Pick<
+    ConnectionOptions,
+    'ca' | 'cert' | 'key' | 'passphrase'
+  >
+
+  constructor(
+    proxyUrl: string,
+    options: HttpsProxyAgentOptions<string> & ConnectionOptions,
+  ) {
+    super(proxyUrl, options)
+    const { ca, cert, key, passphrase } = options
+    this.targetTLSOptions = { ca, cert, key, passphrase }
+  }
+
+  override connect(...[req, opts]: Parameters<HttpsProxyAgent<string>['connect']>) {
+    return super.connect(req, { ...this.targetTLSOptions, ...opts })
   }
 }
 
@@ -150,7 +215,7 @@ function createHttpsProxyAgent(
     ...(caCerts && { ca: caCerts }),
   }
 
-  if (isEnvTruthy(process.env.CLAUDE_CODE_PROXY_RESOLVES_HOSTS)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_PROXY_RESOLVES_HOSTS)) {
     // Skip local DNS resolution - let the proxy resolve hostnames
     // This is needed for environments where DNS is not configured locally
     // and instead handled by the proxy (as in sandboxes)
@@ -159,7 +224,7 @@ function createHttpsProxyAgent(
     }
   }
 
-  return new HttpsProxyAgent(proxyUrl, { ...agentOptions, ...extra })
+  return new TargetTLSHttpsProxyAgent(proxyUrl, { ...agentOptions, ...extra })
 }
 
 /**
@@ -193,9 +258,13 @@ export function createAxiosInstance(
   return instance
 }
 
+function getProxyAgentCacheKey(uri: string): string {
+  return JSON.stringify([uri, getNoProxy()])
+}
+
 /**
- * Get or create a memoized proxy agent for the given URI
- * Now respects NO_PROXY environment variable
+ * Get or create a proxy agent cached by URI and effective NO_PROXY value.
+ * Include the bypass list because wildcard normalization pins it on the agent.
  */
 export const getProxyAgent = memoize((uri: string): undici.Dispatcher => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -204,19 +273,19 @@ export const getProxyAgent = memoize((uri: string): undici.Dispatcher => {
   const caCerts = getCACertificates()
 
   // Use EnvHttpProxyAgent to respect NO_PROXY
-  // This agent automatically checks NO_PROXY for each request
-  const proxyOptions: undici.EnvHttpProxyAgent.Options & {
-    requestTls?: {
-      cert?: string | Buffer
-      key?: string | Buffer
-      passphrase?: string
-      ca?: string | string[] | Buffer
-    }
-  } = {
+  const noProxy = getNoProxy()
+  const normalizedNoProxy = noProxy?.replace(/(^|[,\s])\*\./g, '$1.')
+  const proxyOptions: undici.EnvHttpProxyAgent.Options = {
     // Override both HTTP and HTTPS proxy with the provided URI
     httpProxy: uri,
     httpsProxy: uri,
-    noProxy: process.env.NO_PROXY || process.env.no_proxy,
+    // Keep the v7 CONNECT default for HTTP targets as well as HTTPS targets.
+    proxyTunnel: true,
+    // v8 excludes the apex for *.domain entries. Preserve our existing
+    // apex-and-subdomain contract, shared with the Axios/WebSocket helpers.
+    // Leave ordinary values unset so undici rereads the environment. Explicit
+    // normalized values are refreshed via the cache key and env reconfiguration.
+    ...(normalizedNoProxy !== noProxy && { noProxy: normalizedNoProxy }),
   }
 
   // Set both connect and requestTls so TLS options apply to both paths:
@@ -235,8 +304,13 @@ export const getProxyAgent = memoize((uri: string): undici.Dispatcher => {
     proxyOptions.requestTls = tlsOpts
   }
 
-  return new undiciMod.EnvHttpProxyAgent(proxyOptions)
-})
+  // Node 24's native fetch still uses dispatcher v1 callbacks. The public
+  // bridge also accepts v2 handlers and preserves HTTP/1.1 for legacy callers.
+  const agent = new undiciMod.EnvHttpProxyAgent(proxyOptions)
+  return typeof Bun === 'undefined'
+    ? new undiciMod.Dispatcher1Wrapper(agent)
+    : agent
+}, getProxyAgentCacheKey)
 
 /**
  * Get an HTTP agent configured for WebSocket proxy support
@@ -325,6 +399,11 @@ export function getProxyFetchOptions(opts?: { forAnthropicAPI?: boolean }): {
  * This ensures all HTTP requests use the proxy and/or mTLS if configured
  */
 let proxyInterceptorId: number | undefined
+let installedDispatcher: undici.Dispatcher | undefined
+let installedProxyCacheKey: string | undefined
+let installedTLSDispatcher = false
+let installedTLSAgent: ReturnType<typeof getMTLSAgent>
+let ownsInstalledDispatcher = false
 
 export function configureGlobalAgents(): void {
   const proxyUrl = getProxyUrl()
@@ -368,25 +447,48 @@ export function configureGlobalAgents(): void {
       }
       return config
     })
-
-    // Set global dispatcher that now respects NO_PROXY via EnvHttpProxyAgent
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    ;(require('undici') as typeof undici).setGlobalDispatcher(
-      getProxyAgent(proxyUrl),
-    )
-  } else if (mtlsAgent) {
-    // No proxy but mTLS is configured
+  } else {
     axios.defaults.httpsAgent = mtlsAgent
+  }
 
-    // Set undici global dispatcher with mTLS
-    const mtlsOptions = getTLSFetchOptions()
-    if (mtlsOptions.dispatcher) {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      ;(require('undici') as typeof undici).setGlobalDispatcher(
-        mtlsOptions.dispatcher,
-      )
+  // Keep the ordinary direct path lazy. Only clear our proxy/TLS installation
+  // while it is still global; another caller may have installed a replacement.
+  if (!proxyUrl && !mtlsAgent && installedProxyCacheKey === undefined && !installedTLSDispatcher) return
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const undiciMod = require('undici') as typeof undici
+  if (!proxyUrl && !mtlsAgent && undiciMod.getGlobalDispatcher() !== installedDispatcher) return
+
+  // Reuse our TLS installation while its source configuration remains cached.
+  const cachedTLSDispatcher = !proxyUrl && mtlsAgent && installedTLSDispatcher &&
+    installedTLSAgent === mtlsAgent ? installedDispatcher : undefined
+  const tlsOptions = proxyUrl || cachedTLSDispatcher ? undefined : getTLSFetchOptions()
+  const dispatcher = proxyUrl ? getProxyAgent(proxyUrl) :
+    cachedTLSDispatcher ?? tlsOptions?.dispatcher ?? new undiciMod.Agent({ connect: tlsOptions?.tls })
+  undiciMod.setGlobalDispatcher(dispatcher)
+
+  if (installedDispatcher && installedDispatcher !== dispatcher) {
+    // Evict only the retired proxy, leaving the active dispatcher cached.
+    if (installedProxyCacheKey !== undefined &&
+        getProxyAgent.cache.get(installedProxyCacheKey) === installedDispatcher) {
+      getProxyAgent.cache.delete(installedProxyCacheKey)
+    }
+    // Proxy dispatchers are shared with callers that can retain fetch options.
+    // Eviction does not prove those references are gone, so leave them open.
+    if (ownsInstalledDispatcher || (installedTLSDispatcher && installedTLSAgent !== mtlsAgent)) {
+      try {
+        // Graceful close lets in-flight requests finish without blocking updates.
+        void installedDispatcher.close().catch(() => {})
+      } catch {
+        // Dispatcher cleanup is best effort.
+      }
     }
   }
+  installedDispatcher = dispatcher
+  installedProxyCacheKey = proxyUrl ? getProxyAgentCacheKey(proxyUrl) : undefined
+  installedTLSDispatcher = !proxyUrl && !!mtlsAgent
+  installedTLSAgent = mtlsAgent
+  // Only the plain direct dispatcher is private; proxy options are handed out.
+  ownsInstalledDispatcher = !proxyUrl && !mtlsAgent
 }
 
 /**
@@ -401,8 +503,14 @@ export async function getAWSClientProxyConfig(): Promise<object> {
   }
 
   const [{ NodeHttpHandler }, { defaultProvider }] = await Promise.all([
-    import('@smithy/node-http-handler'),
-    import('@aws-sdk/credential-provider-node'),
+    importOptionalRuntimeModule<typeof import('@smithy/node-http-handler')>(
+      '@smithy/node-http-handler',
+      'AWS proxy support',
+    ),
+    importOptionalRuntimeModule<typeof import('@aws-sdk/credential-provider-node')>(
+      '@aws-sdk/credential-provider-node',
+      'AWS proxy support',
+    ),
   ])
 
   const agent = createHttpsProxyAgent(proxyUrl)

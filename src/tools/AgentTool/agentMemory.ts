@@ -9,7 +9,7 @@ import { getCwd } from '../../utils/cwd.js'
 import { findCanonicalGitRoot } from '../../utils/git.js'
 import { sanitizePath } from '../../utils/path.js'
 
-// Persistent agent memory scope: 'user' (~/.claude/agent-memory/), 'project' (.claude/agent-memory/), or 'local' (.claude/agent-memory-local/)
+// Persistent agent memory scope: 'user' (~/.openclaude/agent-memory/), 'project' (.openclaude/agent-memory/), or 'local' (.openclaude/agent-memory-local/)
 export type AgentMemoryScope = 'user' | 'project' | 'local'
 
 /**
@@ -23,14 +23,14 @@ function sanitizeAgentTypeForPath(agentType: string): string {
 
 /**
  * Returns the local agent memory directory, which is project-specific and not checked into VCS.
- * When CLAUDE_CODE_REMOTE_MEMORY_DIR is set, persists to the mount with project namespacing.
- * Otherwise, uses <cwd>/.claude/agent-memory-local/<agentType>/.
+ * When OPENCLAUDE_REMOTE_MEMORY_DIR is set, persists to the mount with project namespacing.
+ * Otherwise, uses <cwd>/.openclaude/agent-memory-local/<agentType>/.
  */
 function getLocalAgentMemoryDir(dirName: string): string {
-  if (process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR) {
+  if (process.env.OPENCLAUDE_REMOTE_MEMORY_DIR) {
     return (
       join(
-        process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR,
+        process.env.OPENCLAUDE_REMOTE_MEMORY_DIR,
         'projects',
         sanitizePath(
           findCanonicalGitRoot(getProjectRoot()) ?? getProjectRoot(),
@@ -40,13 +40,13 @@ function getLocalAgentMemoryDir(dirName: string): string {
       ) + sep
     )
   }
-  return join(getCwd(), '.claude', 'agent-memory-local', dirName) + sep
+  return join(getCwd(), '.openclaude', 'agent-memory-local', dirName) + sep
 }
 
 /**
  * Returns the agent memory directory for a given agent type and scope.
  * - 'user' scope: <memoryBase>/agent-memory/<agentType>/
- * - 'project' scope: <cwd>/.claude/agent-memory/<agentType>/
+ * - 'project' scope: <cwd>/.openclaude/agent-memory/<agentType>/
  * - 'local' scope: see getLocalAgentMemoryDir()
  */
 export function getAgentMemoryDir(
@@ -56,7 +56,7 @@ export function getAgentMemoryDir(
   const dirName = sanitizeAgentTypeForPath(agentType)
   switch (scope) {
     case 'project':
-      return join(getCwd(), '.claude', 'agent-memory', dirName) + sep
+      return join(getCwd(), '.openclaude', 'agent-memory', dirName) + sep
     case 'local':
       return getLocalAgentMemoryDir(dirName)
     case 'user':
@@ -64,43 +64,79 @@ export function getAgentMemoryDir(
   }
 }
 
-// Check if file is within an agent memory directory (any scope).
-export function isAgentMemoryPath(absolutePath: string): boolean {
+/**
+ * Returns the agent memory root directory containing the given path, or
+ * undefined when the path is outside every agent-memory scope. Companion to
+ * isAgentMemoryPath for callers that validate the resolved (symlink-free)
+ * destination stays inside the matched root, so a symlink inside the memory
+ * dir cannot redirect a write elsewhere.
+ */
+export function getAgentMemoryRoot(absolutePath: string): string | undefined {
   // SECURITY: Normalize to prevent path traversal bypasses via .. segments
   const normalizedPath = normalize(absolutePath)
   const memoryBase = getMemoryBaseDir()
 
   // User scope: check memory base (may be custom dir or config home)
-  if (normalizedPath.startsWith(join(memoryBase, 'agent-memory') + sep)) {
-    return true
+  const userRoot = join(memoryBase, 'agent-memory')
+  if (normalizedPath.startsWith(userRoot + sep)) {
+    return userRoot
   }
 
   // Project scope: always cwd-based (not redirected)
-  if (
-    normalizedPath.startsWith(join(getCwd(), '.claude', 'agent-memory') + sep)
-  ) {
-    return true
+  const projectRoot = join(getCwd(), '.openclaude', 'agent-memory')
+  if (normalizedPath.startsWith(projectRoot + sep)) {
+    return projectRoot
   }
 
-  // Local scope: persisted to mount when CLAUDE_CODE_REMOTE_MEMORY_DIR is set, otherwise cwd-based
-  if (process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR) {
-    if (
-      normalizedPath.includes(sep + 'agent-memory-local' + sep) &&
-      normalizedPath.startsWith(
-        join(process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR, 'projects') + sep,
-      )
-    ) {
-      return true
-    }
-  } else if (
-    normalizedPath.startsWith(
-      join(getCwd(), '.claude', 'agent-memory-local') + sep,
+  // Local scope: persisted to mount when OPENCLAUDE_REMOTE_MEMORY_DIR is set, otherwise cwd-based
+  if (process.env.OPENCLAUDE_REMOTE_MEMORY_DIR) {
+    const marker = sep + 'agent-memory-local'
+    const remoteProjectsRoot = join(
+      process.env.OPENCLAUDE_REMOTE_MEMORY_DIR,
+      'projects',
     )
-  ) {
-    return true
+    // The generated layout is projects/<project>/agent-memory-local, so the
+    // marker must sit directly below a single project segment inside the
+    // projects root. Searching the whole path would let an
+    // agent-memory-local segment inside the configured base anchor the
+    // containment root at the wrong directory.
+    if (normalizedPath.startsWith(remoteProjectsRoot + sep)) {
+      const rest = normalizedPath.slice(remoteProjectsRoot.length + 1)
+      const projectEnd = rest.indexOf(sep)
+      if (
+        projectEnd > 0 &&
+        rest.slice(projectEnd).startsWith(marker + sep)
+      ) {
+        return normalizedPath.slice(
+          0,
+          remoteProjectsRoot.length + 1 + projectEnd + marker.length,
+        )
+      }
+    }
+  } else {
+    const localRoot = join(getCwd(), '.openclaude', 'agent-memory-local')
+    if (normalizedPath.startsWith(localRoot + sep)) {
+      return localRoot
+    }
   }
 
-  return false
+  return undefined
+}
+
+// Check if file is within an agent memory directory (any scope).
+export function isAgentMemoryPath(absolutePath: string): boolean {
+  if (getAgentMemoryRoot(absolutePath) !== undefined) return true
+
+  // Keep the lexical match for reads and for writes without the optional
+  // boundary. Only the boundary uses the exact generated containment root.
+  const remoteMemoryDir = process.env.OPENCLAUDE_REMOTE_MEMORY_DIR
+  if (!remoteMemoryDir) return false
+
+  const normalizedPath = normalize(absolutePath)
+  return (
+    normalizedPath.startsWith(join(remoteMemoryDir, 'projects') + sep) &&
+    normalizedPath.includes(sep + 'agent-memory-local' + sep)
+  )
 }
 
 /**
@@ -120,7 +156,7 @@ export function getMemoryScopeDisplay(
     case 'user':
       return `User (${join(getMemoryBaseDir(), 'agent-memory')}/)`
     case 'project':
-      return 'Project (.claude/agent-memory/)'
+      return 'Project (.openclaude/agent-memory/)'
     case 'local':
       return `Local (${getLocalAgentMemoryDir('...')})`
     default:
@@ -133,7 +169,7 @@ export function getMemoryScopeDisplay(
  * Creates the memory directory if needed and returns a prompt with memory contents.
  *
  * @param agentType The agent's type name (used as directory name)
- * @param scope 'user' for ~/.claude/agent-memory/ or 'project' for .claude/agent-memory/
+ * @param scope 'user' for ~/.openclaude/agent-memory/ or 'project' for .openclaude/agent-memory/
  */
 export function loadAgentMemoryPrompt(
   agentType: string,
@@ -165,7 +201,7 @@ export function loadAgentMemoryPrompt(
   void ensureMemoryDirExists(memoryDir)
 
   const coworkExtraGuidelines =
-    process.env.CLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES
+    process.env.OPENCLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES
   return buildMemoryPrompt({
     displayName: 'Persistent Agent Memory',
     memoryDir,

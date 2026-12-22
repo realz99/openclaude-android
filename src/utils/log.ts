@@ -1,5 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { BetaMessageStreamParams } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import type { Dirent } from 'fs'
 import { readdir, readFile, stat } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
 import { join } from 'path'
@@ -19,6 +20,7 @@ import { stripDisplayTags, stripDisplayTagsAllowEmpty } from './displayTags.js'
 import { isEnvTruthy } from './envUtils.js'
 import { toError } from './errors.js'
 import { isEssentialTrafficOnly } from './privacyLevel.js'
+import { jsonRedactor, redactSensitiveInfo } from './redaction.js'
 import { jsonParse } from './slowOperations.js'
 
 /**
@@ -166,20 +168,23 @@ export function logError(error: unknown): void {
   try {
     // Check if error reporting should be disabled
     if (
-      // Cloud providers (Bedrock/Vertex/Foundry) always disable features
-      isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) ||
-      isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) ||
-      isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY) ||
+      // Cloud providers (Bedrock/Vertex/Gemini Vertex/Foundry) always disable features
+      isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) ||
+      isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX) ||
+      isEnvTruthy(process.env.OPENCLAUDE_USE_GEMINI_VERTEX) ||
+      isEnvTruthy(process.env.OPENCLAUDE_USE_FOUNDRY) ||
       process.env.DISABLE_ERROR_REPORTING ||
       isEssentialTrafficOnly()
     ) {
       return
     }
 
-    const errorStr = err.stack || err.message
+    // Build a sanitized copy so callers that keep a reference to the
+    // original error don't see redacted message/stack as a side effect.
+    const sanitizedErr = sanitizeError(err)
 
     const errorInfo = {
-      error: errorStr,
+      error: sanitizedErr.stack || sanitizedErr.message,
       timestamp: new Date().toISOString(),
     }
 
@@ -188,14 +193,54 @@ export function logError(error: unknown): void {
 
     // If sink not attached, queue the event
     if (errorLogSink === null) {
-      errorQueue.push({ type: 'error', error: err })
+      errorQueue.push({ type: 'error', error: sanitizedErr })
       return
     }
 
-    errorLogSink.logError(err)
+    errorLogSink.logError(sanitizedErr)
   } catch {
     // pass
   }
+}
+
+/**
+ * Build a sanitized copy of an Error that has its message, stack, and all
+ * enumerable own string/object properties redacted. The original error is
+ * not mutated. The returned copy shares the same prototype chain so
+ * `instanceof` checks and inherited getters (e.g. `.name`) still work.
+ *
+ * @internal exported for testing only
+ */
+export function sanitizeError(err: Error): Error {
+  const sanitizedErr = Object.assign(Object.create(Object.getPrototypeOf(err)), err)
+  sanitizedErr.message = redactSensitiveInfo(err.message)
+  if (err.stack) {
+    sanitizedErr.stack = redactSensitiveInfo(err.stack)
+  }
+  for (const key of Object.keys(err)) {
+    const value = (err as unknown as Record<string, unknown>)[key]
+    if (typeof value === 'string') {
+      const redacted = jsonRedactor(key, value)
+      if (typeof redacted === 'string') {
+        (sanitizedErr as unknown as Record<string, unknown>)[key] = redacted
+      }
+    } else if (typeof value === 'object' && value !== null) {
+      const topLevelRedacted = jsonRedactor(key, value)
+      if (topLevelRedacted !== value) {
+        ;(sanitizedErr as unknown as Record<string, unknown>)[key] =
+          topLevelRedacted
+        continue
+      }
+      try {
+        ;(sanitizedErr as unknown as Record<string, unknown>)[key] = JSON.parse(
+          JSON.stringify(value, jsonRedactor),
+        )
+      } catch {
+        ;(sanitizedErr as unknown as Record<string, unknown>)[key] = "[REDACTED]"
+      }
+    }
+  }
+  return sanitizedErr
 }
 
 export function getInMemoryErrors(): { error: string; timestamp: string }[] {
@@ -229,7 +274,9 @@ export async function getErrorLogByIndex(
  * @private
  */
 async function loadLogList(path: string): Promise<LogOption[]> {
-  let files: Awaited<ReturnType<typeof readdir>>
+  // readdir's withFileTypes overload returns Dirent<string>[]; ReturnType of
+  // the bare function picks the Buffer overload, so annotate explicitly.
+  let files: Dirent[]
   try {
     files = await readdir(path, { withFileTypes: true })
   } catch {

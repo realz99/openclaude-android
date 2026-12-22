@@ -1,6 +1,5 @@
 import { c as _c } from "react-compiler-runtime";
 import * as React from 'react';
-import { useMemo } from 'react';
 import { useTerminalSize } from '../../../hooks/useTerminalSize.js';
 import { Box, NoSelect, Text } from '../../../ink.js';
 import { intersperse } from '../../../utils/array.js';
@@ -13,7 +12,7 @@ type Props = {
   fileExists: boolean;
   oldContent: string;
 };
-export function FileWriteToolDiff(t0) {
+export function FileWriteToolDiff(t0: Props): React.ReactNode {
   const $ = _c(15);
   const {
     file_path,
